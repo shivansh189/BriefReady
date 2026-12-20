@@ -233,7 +233,7 @@ export function WorkspaceClient() {
   const moreMenuRef = useRef<HTMLDivElement>(null);
   const auditGenerationRef = useRef(0);
   const auditAbortRef = useRef<AbortController | null>(null);
-  const draftUiGenRef = useRef(0);
+  const draftClearDeleteGenRef = useRef(0);
   const rawTextRef = useRef(rawText);
 
   const updateRawText = (nextText: string) => {
@@ -326,7 +326,6 @@ export function WorkspaceClient() {
     window.addEventListener("pointerdown", onPointerDown);
     const onStorage = (e: StorageEvent) => {
       if (isDraftStorageKey(e.key)) {
-        draftUiGenRef.current += 1;
         setSavedDrafts(readDraftsSnapshot());
       }
     };
@@ -358,7 +357,7 @@ export function WorkspaceClient() {
     contextOverride?: DraftSaveContext
   ) => {
     if (!preferences.autoSaveDrafts) return;
-    const uiGen = draftUiGenRef.current;
+    const clearDeleteGen = draftClearDeleteGenRef.current;
     const entry = createSavedDraftEntry(
       text,
       brief,
@@ -367,28 +366,30 @@ export function WorkspaceClient() {
       contextOverride
     );
     void saveDraftCoordinated(entry)
-      .then((next) => {
-        if (uiGen === draftUiGenRef.current) {
-          setSavedDrafts(next);
+      .then(() => {
+        // Refresh from storage whenever no local clear/delete happened while
+        // this save was pending (so cross-tab storage events never drop it).
+        if (clearDeleteGen === draftClearDeleteGenRef.current) {
+          setSavedDrafts(readDraftsSnapshot());
         }
       })
       .catch(() => {
-        if (uiGen === draftUiGenRef.current) {
+        if (clearDeleteGen === draftClearDeleteGenRef.current) {
           setSavedDrafts(readDraftsSnapshot());
         }
       });
   };
 
   const deleteSavedDraft = (draftId: string, draftRawText?: string) => {
-    const uiGen = ++draftUiGenRef.current;
+    const clearDeleteGen = ++draftClearDeleteGenRef.current;
     void deleteDraftCoordinated(draftId, undefined, draftRawText)
       .then((next) => {
-        if (uiGen === draftUiGenRef.current) {
+        if (clearDeleteGen === draftClearDeleteGenRef.current) {
           setSavedDrafts(next);
         }
       })
       .catch(() => {
-        if (uiGen === draftUiGenRef.current) {
+        if (clearDeleteGen === draftClearDeleteGenRef.current) {
           setSavedDrafts(readDraftsSnapshot());
           setErrorMessage("Could not delete saved draft from browser storage.");
         }
@@ -2252,14 +2253,14 @@ export function WorkspaceClient() {
           auditGenerationRef.current += 1;
           setIsAnalyzing(false);
 
-          const uiGen = ++draftUiGenRef.current;
+          const clearDeleteGen = ++draftClearDeleteGenRef.current;
           try {
             await clearDraftsCoordinated();
-            if (uiGen === draftUiGenRef.current) {
+            if (clearDeleteGen === draftClearDeleteGenRef.current) {
               setSavedDrafts([]);
             }
           } catch (err) {
-            if (uiGen === draftUiGenRef.current) {
+            if (clearDeleteGen === draftClearDeleteGenRef.current) {
               setSavedDrafts(readDraftsSnapshot());
             }
             throw err;

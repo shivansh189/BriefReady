@@ -499,9 +499,12 @@ export function buildOfflineDeterministicBrief(
     const localClause = `${clauseBefore}${deliverableMatch[0]}${clauseAfter}`;
 
     const boundedMod =
-      "(?:at\\s+least|up\\s+to|minimum(?:\\s+of)?|max(?:imum)?(?:\\s+of)?|about|around|roughly|nearly)";
+      "(?:at\\s+least|at\\s+most|up\\s+to|minimum(?:\\s+of)?|min(?:\\s+of)?|max(?:imum)?(?:\\s+of)?|about|around|roughly|nearly|approx(?:imately)?)";
+    const trailingBoundedMod =
+      "(?:minimum|min|maximum|max|at\\s+least|at\\s+most|or\\s+more|or\\s+less|or\\s+fewer|approx(?:imately)?|roughly|plus)";
     const exactMod = "(?:exactly|just|only|a\\s+total\\s+of|total\\s+of)";
-    const countExpr = "(\\d+(?:\\s*(?:-|to)\\s*\\d+)?\\s+(?:pages?|screens?|views?))";
+    const countExpr =
+      "(\\d+(?:\\s*(?:-|to)\\s*\\d+|\\+)?\\s+(?:pages?|screens?|views?))";
 
     const hyphenatedCount = /(\d+-page)/i.exec(deliverableMatch[0]);
     if (hyphenatedCount) {
@@ -514,34 +517,48 @@ export function buildOfflineDeterministicBrief(
           isExact: false,
         };
       }
+      const boundedAfterHyphen = new RegExp(
+        `^\\s+(${trailingBoundedMod})\\b`,
+        "i"
+      ).exec(clauseAfter);
+      if (boundedAfterHyphen) {
+        return {
+          text: `${hyphenatedCount[1].trim()} ${boundedAfterHyphen[1].trim()}`,
+          isExact: false,
+        };
+      }
     }
 
     const afterRe = new RegExp(
-      `${escapedDeliverable}\\s+(?:with|of|having|including|featuring|containing)?\\s*(?:(${boundedMod})|(${exactMod}))?\\s*${countExpr}\\b`,
+      `${escapedDeliverable}\\s+(?:with|of|having|including|featuring|containing)?\\s*(?:(${boundedMod})|(${exactMod}))?\\s*${countExpr}(?:\\s+(${trailingBoundedMod}))?\\b`,
       "i"
     );
     const afterMatch = afterRe.exec(localClause);
     if (afterMatch) {
       const bounded = afterMatch[1]?.trim();
       const count = afterMatch[3].trim();
-      const isRange = /(?:-|\bto\b)/i.test(count);
+      const trailing = afterMatch[4]?.trim();
+      const isRangeOrPlus = /(?:-|\bto\b|\+)/i.test(count);
+      const parts = [bounded, count, trailing].filter(Boolean);
       return {
-        text: bounded ? `${bounded} ${count}` : count,
-        isExact: !bounded && !isRange,
+        text: parts.join(" "),
+        isExact: !bounded && !trailing && !isRangeOrPlus,
       };
     }
     const beforeRe = new RegExp(
-      `\\b(?:(${boundedMod})|(${exactMod}))?\\s*${countExpr}\\s+${escapedDeliverable}`,
+      `\\b(?:(${boundedMod})|(${exactMod}))?\\s*${countExpr}\\s+${escapedDeliverable}(?:\\s+(${trailingBoundedMod}))?\\b`,
       "i"
     );
     const beforeMatch = beforeRe.exec(localClause);
     if (beforeMatch) {
       const bounded = beforeMatch[1]?.trim();
       const count = beforeMatch[3].trim();
-      const isRange = /(?:-|\bto\b)/i.test(count);
+      const trailing = beforeMatch[4]?.trim();
+      const isRangeOrPlus = /(?:-|\bto\b|\+)/i.test(count);
+      const parts = [bounded, count, trailing].filter(Boolean);
       return {
-        text: bounded ? `${bounded} ${count}` : count,
-        isExact: !bounded && !isRange,
+        text: parts.join(" "),
+        isExact: !bounded && !trailing && !isRangeOrPlus,
       };
     }
     return null;

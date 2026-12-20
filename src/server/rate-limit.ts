@@ -177,6 +177,7 @@ export async function checkEndpointRateLimit(
     failClosedOnRedisError?: boolean;
     trustConfig?: ClientIpTrustConfig;
     isProduction?: boolean;
+    allowUntrustedLocalDev?: boolean;
   }
 ): Promise<{
   allowed: boolean;
@@ -190,22 +191,22 @@ export async function checkEndpointRateLimit(
   const isProd = options?.isProduction ?? process.env.NODE_ENV === "production";
   const ip = resolveTrustedClientIp(headers, options?.trustConfig);
   if (!ip) {
-    const host = headers.get("host")?.trim().toLowerCase() ?? "";
-    const isLocalhostDev =
+    // Only allow the local-development in-memory fallback when explicitly
+    // configured by environment (never inferred from caller-controlled headers).
+    const allowLocalDev =
       !isProd &&
       process.env.REQUIRE_TRUSTED_CLIENT_IP !== "true" &&
-      /^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/.test(host);
+      (options?.allowUntrustedLocalDev ??
+        process.env.BRIEFREADY_LOCAL_DEV === "true");
 
-    if (isLocalhostDev) {
-      return checkMemoryRateLimit(`${scope}:localhost`, maxRequests, windowMs);
+    if (allowLocalDev) {
+      return checkMemoryRateLimit(`${scope}:local-dev`, maxRequests, windowMs);
     }
 
-    // In production or any non-localhost deployment without a trusted ingress IP,
-    // fail closed rather than bypassing throttling or collapsing visitors onto one bucket.
     if (!warnedUntrustedIp && process.env.NODE_ENV !== "test") {
       warnedUntrustedIp = true;
       console.error(
-        "[BriefReady] Rejecting rate-limited request: no trusted ingress IP configured. Deploy behind Vercel/Cloudflare/Fly or set TRUST_PROXY=true / TRUSTED_PROXY_HEADER."
+        "[BriefReady] Rejecting rate-limited request: no trusted ingress IP configured. Deploy behind Vercel/Cloudflare/Fly, set TRUST_PROXY=true / TRUSTED_PROXY_HEADER, or set BRIEFREADY_LOCAL_DEV=true for local development."
       );
     }
     return { allowed: false, remaining: 0, resetMs: windowMs };

@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  STORAGE_DRAFTS_KEY,
+  STORAGE_DRAFT_ITEM_PREFIX,
   clearDraftsCoordinated,
   createSavedDraftEntry,
   readDraftsSnapshot,
@@ -254,11 +256,16 @@ describe("Round 2 Deliverables Checklist, Inline Editors & Smart Questions", () 
     expect(exactDeliv?.status).toBe("confirmed");
     expect(exactDeliv?.claim).toContain("5 pages");
 
-    // Bounded or approximate counts must preserve the modifier and stay unclear
+    // Bounded or approximate counts (leading, trailing, or range) must preserve the modifier and stay unclear
     for (const [boundedPrompt, expectedPhrase] of [
       ["Build a website with up to 5 pages.", "up to 5 pages"],
       ["Build a website with at least 5 pages.", "at least 5 pages"],
+      ["Build a website with 5 pages minimum.", "5 pages minimum"],
+      ["Build a website with 5 pages max.", "5 pages max"],
+      ["Build a website with 5 pages or more.", "5 pages or more"],
+      ["Build a website with 5+ pages.", "5+ pages"],
       ["Build an up to 5-page website.", "up to 5-page"],
+      ["Build a 5-page website minimum.", "5-page minimum"],
       ["Build a website with 5-8 pages.", "5-8 pages"],
     ] as const) {
       const boundedBrief = buildOfflineDeterministicBrief(boundedPrompt);
@@ -637,31 +644,31 @@ describe("Round 2 Privacy, Share-Link Integrity & Media Security Guards", () => 
     );
     expect(prodUntrusted.allowed).toBe(false);
 
-    // Non-localhost staging without trusted ingress also fails closed
+    // Spoofed Host: localhost on a non-production staging server without explicit local-dev config MUST fail closed
+    const spoofedStagingHeaders = new Headers({ host: "localhost:3000" });
     const stagingUntrusted = await checkEndpointRateLimit(
-      new Headers({ host: "staging.briefready.app" }),
+      spoofedStagingHeaders,
       "test-staging-untrusted",
       5,
       60_000,
-      { trustConfig: {}, isProduction: false }
+      { trustConfig: {}, isProduction: false, allowUntrustedLocalDev: false }
     );
     expect(stagingUntrusted.allowed).toBe(false);
 
-    // Local development on localhost enforces the local memory rate limit without bypassing throttling
-    const localDevHeaders = new Headers({ host: "localhost:3000" });
+    // Explicitly configured local development enforces the local memory rate limit without trusting Host
     const local1 = await checkEndpointRateLimit(
-      localDevHeaders,
+      new Headers(),
       "test-local-dev",
       1,
       60_000,
-      { trustConfig: {}, isProduction: false }
+      { trustConfig: {}, isProduction: false, allowUntrustedLocalDev: true }
     );
     const local2 = await checkEndpointRateLimit(
-      localDevHeaders,
+      new Headers(),
       "test-local-dev",
       1,
       60_000,
-      { trustConfig: {}, isProduction: false }
+      { trustConfig: {}, isProduction: false, allowUntrustedLocalDev: true }
     );
     expect(local1.allowed).toBe(true);
     expect(local2.allowed).toBe(false);
@@ -679,22 +686,64 @@ describe("Round 2 Privacy, Share-Link Integrity & Media Security Guards", () => 
     expect(trusted2.allowed).toBe(false);
   });
 
-  it("coordinates independent cross-tab draft saves, deletion tombstones, clear epochs, and storage errors", async () => {
-    const map = new Map<string, string>();
-    const memoryStorage: Storage = {
+  it("coordinates interleaved cross-tab saves, clears, deletes, legacy migration limits, and storage errors", async () => {
+    const createMemoryStorage = (backing: Map<string, string>): Storage => ({
       get length() {
-        return map.size;
+        return backing.size;
       },
-      clear: () => map.clear(),
-      getItem: (key: string) => map.get(key) ?? null,
-      key: (index: number) => Array.from(map.keys())[index] ?? null,
+      clear: () => backing.clear(),
+      getItem: (key: string) => backing.get(key) ?? null,
+      key: (index: number) => Array.from(backing.keys())[index] ?? null,
       removeItem: (key: string) => {
-        map.delete(key);
+        backing.delete(key);
       },
       setItem: (key: string, value: string) => {
-        map.set(key, value);
+        backing.set(key, value);
       },
+    });
+
+    // Deterministic deferred-write test double: Tab A reads a frozen snapshot of
+    // storage (the exact pre-write state before Tab B runs) and records its writes
+    // into a buffer that is flushed AFTER Tab B completes, forcing true read/write
+    // overlap between simulated tabs.
+    const createDeferredWriteSession = (backing: Map<string, string>) => {
+      const frozenReadView = new Map<string, string>(backing);
+      const pendingOps: Array<
+        | { type: "set"; key: string; value: string }
+        | { type: "remove"; key: string }
+      > = [];
+      const storage: Storage = {
+        get length() {
+          return frozenReadView.size;
+        },
+        clear: () => {
+          frozenReadView.clear();
+        },
+        getItem: (key: string) => frozenReadView.get(key) ?? null,
+        key: (index: number) => Array.from(frozenReadView.keys())[index] ?? null,
+        removeItem: (key: string) => {
+          frozenReadView.delete(key);
+          pendingOps.push({ type: "remove", key });
+        },
+        setItem: (key: string, value: string) => {
+          frozenReadView.set(key, value);
+          pendingOps.push({ type: "set", key, value });
+        },
+      };
+      const flushToBacking = () => {
+        for (const op of pendingOps) {
+          if (op.type === "set") {
+            backing.set(op.key, op.value);
+          } else {
+            backing.delete(op.key);
+          }
+        }
+      };
+      return { storage, flushToBacking };
     };
+
+    const map = new Map<string, string>();
+    const memoryStorage = createMemoryStorage(map);
 
     // Load two genuinely separate module instances (simulating two independent browser tabs)
     vi.resetModules();
@@ -717,28 +766,74 @@ describe("Round 2 Privacy, Share-Link Integrity & Media Security Guards", () => 
       memoryStorage
     );
 
-    // Concurrent saves from two independent tabs must both persist without overwriting each other
-    await Promise.all([
-      tabA.saveDraftCoordinated(entryA, memoryStorage),
-      tabB.saveDraftCoordinated(entryB, memoryStorage),
-    ]);
+    // 1. Forced-interleaving concurrent saves of DIFFERENT drafts: both Tab A and Tab B
+    //    read the exact same empty pre-write state before either writes; Tab A's writes
+    //    flush AFTER Tab B writes, yet both drafts survive.
+    const diffSessionA = createDeferredWriteSession(map);
+    await tabA.saveDraftCoordinated(entryA, diffSessionA.storage);
+    await tabB.saveDraftCoordinated(entryB, memoryStorage);
+    diffSessionA.flushToBacking();
     expect(readDraftsSnapshot(memoryStorage).length).toBe(2);
 
-    // A stale save queued in Tab A BEFORE Tab B clears (even with a future skewed clock) must NOT resurrect drafts
-    const staleBeforeClear = {
+    // 2. Forced-interleaving concurrent saves of the SAME rawText: older Tab A reads
+    //    pre-write state and flushes AFTER newer Tab B writes, yet Tab B's newer record wins.
+    const olderSameText = {
       ...tabA.createSavedDraftEntry(
-        "Old queued draft",
+        "Need a bakery website.",
+        { ...briefA, projectTitle: "Older Bakery Title" },
+        undefined,
+        memoryStorage
+      ),
+      updatedAtMs: Date.now() + 100,
+    };
+    const newerSameText = {
+      ...tabB.createSavedDraftEntry(
+        "Need a bakery website.",
+        { ...briefA, projectTitle: "Newer Bakery Title" },
+        undefined,
+        memoryStorage
+      ),
+      updatedAtMs: olderSameText.updatedAtMs + 500,
+    };
+    const sameTextSessionA = createDeferredWriteSession(map);
+    await tabA.saveDraftCoordinated(olderSameText, sameTextSessionA.storage);
+    await tabB.saveDraftCoordinated(newerSameText, memoryStorage);
+    sameTextSessionA.flushToBacking();
+    const sameTextWinner = readDraftsSnapshot(memoryStorage).find(
+      (d) => d.rawText === "Need a bakery website."
+    );
+    expect(sameTextWinner?.title).toBe("Newer Bakery Title");
+
+    // 3. Forced-interleaving save vs clear: Tab A passes pre-write clear check and flushes
+    //    its write AFTER Tab B clears storage, yet cleared drafts NEVER reappear.
+    const staleMidClear = {
+      ...tabA.createSavedDraftEntry(
+        "Mid-clear stale draft",
         briefA,
         undefined,
         memoryStorage
       ),
       updatedAtMs: Date.now() + 60_000,
     };
+    const clearRaceSessionA = createDeferredWriteSession(map);
+    await tabA.saveDraftCoordinated(staleMidClear, clearRaceSessionA.storage);
     await tabB.clearDraftsCoordinated({}, memoryStorage);
-    await tabA.saveDraftCoordinated(staleBeforeClear, memoryStorage);
+    clearRaceSessionA.flushToBacking();
     expect(readDraftsSnapshot(memoryStorage).length).toBe(0);
 
-    // A fresh save created AFTER the clear succeeds even with the exact same millisecond timestamp
+    // 4. Legacy v1 drafts written by an older tab AFTER a v2 clear must NOT reappear
+    const legacyPostClearDraft = createSavedDraftEntry(
+      "Legacy draft after clear",
+      briefA
+    );
+    memoryStorage.setItem(
+      STORAGE_DRAFTS_KEY,
+      JSON.stringify([legacyPostClearDraft])
+    );
+    expect(readDraftsSnapshot(memoryStorage).length).toBe(0);
+    memoryStorage.removeItem(STORAGE_DRAFTS_KEY);
+
+    // 5. Fresh save created AFTER clear succeeds even with the exact same millisecond timestamp
     const freshAfterClear = {
       ...tabB.createSavedDraftEntry(
         "Fresh draft after clear",
@@ -746,39 +841,150 @@ describe("Round 2 Privacy, Share-Link Integrity & Media Security Guards", () => 
         undefined,
         memoryStorage
       ),
-      updatedAtMs: staleBeforeClear.updatedAtMs,
+      updatedAtMs: staleMidClear.updatedAtMs,
     };
     await tabB.saveDraftCoordinated(freshAfterClear, memoryStorage);
     const afterClearList = readDraftsSnapshot(memoryStorage);
     expect(afterClearList.length).toBe(1);
     expect(afterClearList[0].rawText).toBe("Fresh draft after clear");
+    const staleUiId = afterClearList[0].id;
 
-    // A stale save queued in Tab A BEFORE Tab B deletes that draft must NOT resurrect it
-    const staleBeforeDelete = tabA.createSavedDraftEntry(
-      "Fresh draft after clear",
-      briefB,
-      undefined,
-      memoryStorage
-    );
-    await tabB.deleteDraftCoordinated(
-      afterClearList[0].id,
+    // 6. Deleting by rawText removes the current v2 record even when another tab
+    //    re-saved the same rawText with a new id after this tab loaded its menu
+    const reSavedByTabB = {
+      ...tabB.createSavedDraftEntry(
+        "Fresh draft after clear",
+        briefB,
+        undefined,
+        memoryStorage
+      ),
+      updatedAtMs: freshAfterClear.updatedAtMs + 100,
+    };
+    await tabB.saveDraftCoordinated(reSavedByTabB, memoryStorage);
+    expect(readDraftsSnapshot(memoryStorage)[0].id).not.toBe(staleUiId);
+    await tabA.deleteDraftCoordinated(
+      staleUiId,
       memoryStorage,
-      afterClearList[0].rawText
+      "Fresh draft after clear"
     );
-    await tabA.saveDraftCoordinated(staleBeforeDelete, memoryStorage);
     expect(readDraftsSnapshot(memoryStorage).length).toBe(0);
 
-    // A new save created AFTER the deletion succeeds cleanly
-    const freshAfterDelete = tabB.createSavedDraftEntry(
-      "Fresh draft after clear",
+    // 7. Forced-interleaving save vs delete: Tab A passes pre-write delete check and
+    //    flushes its write AFTER Tab B deletes the draft, yet deleted draft NEVER reappears.
+    const toBeDeleted = tabB.createSavedDraftEntry(
+      "Mid-delete target",
       briefB,
       undefined,
       memoryStorage
     );
-    await tabB.saveDraftCoordinated(freshAfterDelete, memoryStorage);
-    expect(readDraftsSnapshot(memoryStorage).length).toBe(1);
+    await tabB.saveDraftCoordinated(toBeDeleted, memoryStorage);
+    const staleMidDelete = tabA.createSavedDraftEntry(
+      "Mid-delete target",
+      briefB,
+      undefined,
+      memoryStorage
+    );
+    const deleteRaceSessionA = createDeferredWriteSession(map);
+    await tabA.saveDraftCoordinated(staleMidDelete, deleteRaceSessionA.storage);
+    await tabB.deleteDraftCoordinated(
+      toBeDeleted.id,
+      memoryStorage,
+      toBeDeleted.rawText
+    );
+    deleteRaceSessionA.flushToBacking();
+    expect(readDraftsSnapshot(memoryStorage).length).toBe(0);
 
-    // Storage errors during clear marker write or key removal must propagate (never look successful)
+    // 8. Combined 8-draft limit applies across legacy v1 and v2 together, and an
+    //    older 9th v2 draft is evicted rather than staying hidden beyond the limit.
+    const limitMap = new Map<string, string>();
+    const limitStorage = createMemoryStorage(limitMap);
+    const legacyFour = [1, 2, 3, 4].map((n) => ({
+      ...createSavedDraftEntry(`Legacy draft ${n}`, briefA),
+      updatedAtMs: 1000 + n,
+    }));
+    limitStorage.setItem(STORAGE_DRAFTS_KEY, JSON.stringify(legacyFour));
+
+    for (let n = 1; n <= 6; n += 1) {
+      const v2Draft = {
+        ...createSavedDraftEntry(
+          `V2 draft ${n}`,
+          briefB,
+          undefined,
+          limitStorage
+        ),
+        updatedAtMs: 2000 + n,
+      };
+      await saveDraftCoordinated(v2Draft, limitStorage);
+    }
+    const storedLegacyAfterCap = JSON.parse(
+      limitStorage.getItem(STORAGE_DRAFTS_KEY) ?? "[]"
+    ) as Array<{ rawText: string }>;
+    const storedV2KeysAfterCap = Array.from(limitMap.keys()).filter((k) =>
+      k.startsWith(STORAGE_DRAFT_ITEM_PREFIX)
+    );
+    expect(storedV2KeysAfterCap.length).toBe(6);
+    expect(storedLegacyAfterCap.length).toBe(2);
+    expect(storedLegacyAfterCap.map((d) => d.rawText)).toEqual([
+      "Legacy draft 3",
+      "Legacy draft 4",
+    ]);
+
+    // Writing an older 9th v2 draft must evict it so no hidden 9th draft remains
+    const olderNinth = {
+      ...createSavedDraftEntry(
+        "Very old ninth draft",
+        briefA,
+        undefined,
+        limitStorage
+      ),
+      updatedAtMs: 500,
+    };
+    await saveDraftCoordinated(olderNinth, limitStorage);
+    const v2KeysAfterNinth = Array.from(limitMap.keys()).filter((k) =>
+      k.startsWith(STORAGE_DRAFT_ITEM_PREFIX)
+    );
+    expect(v2KeysAfterNinth.length).toBe(6);
+    expect(
+      readDraftsSnapshot(limitStorage).some(
+        (d) => d.rawText === "Very old ninth draft"
+      )
+    ).toBe(false);
+
+    // 9. When writing the filtered legacy array fails, unrelated legacy drafts remain intact
+    const legacyFailMap = new Map<string, string>();
+    const baseLegacyFail = createMemoryStorage(legacyFailMap);
+    baseLegacyFail.setItem(
+      STORAGE_DRAFTS_KEY,
+      JSON.stringify([
+        { ...createSavedDraftEntry("Migrated legacy", briefA), updatedAtMs: 1000 },
+        { ...createSavedDraftEntry("Unrelated legacy", briefB), updatedAtMs: 1001 },
+      ])
+    );
+    const legacySetFailsStorage: Storage = {
+      ...baseLegacyFail,
+      get length() {
+        return legacyFailMap.size;
+      },
+      setItem: (key: string, value: string) => {
+        if (key === STORAGE_DRAFTS_KEY) {
+          throw new Error("QuotaExceededError");
+        }
+        legacyFailMap.set(key, value);
+      },
+    };
+    await saveDraftCoordinated(
+      createSavedDraftEntry(
+        "Migrated legacy",
+        briefA,
+        undefined,
+        legacySetFailsStorage
+      ),
+      legacySetFailsStorage
+    );
+    expect(legacyFailMap.get(STORAGE_DRAFTS_KEY)).toBeDefined();
+    expect(legacyFailMap.get(STORAGE_DRAFTS_KEY)).toContain("Unrelated legacy");
+
+    // 10. Storage errors during clear marker write or key removal propagate
     const failingMarkerStorage: Storage = {
       ...memoryStorage,
       get length() {
@@ -792,6 +998,11 @@ describe("Round 2 Privacy, Share-Link Integrity & Media Security Guards", () => 
       clearDraftsCoordinated({}, failingMarkerStorage)
     ).rejects.toThrow("QuotaExceededError");
 
+    // Seed one draft so removeItem is exercised during clear failure check
+    await saveDraftCoordinated(
+      createSavedDraftEntry("Seed before remove fail", briefA, undefined, memoryStorage),
+      memoryStorage
+    );
     const failingRemoveStorage: Storage = {
       ...memoryStorage,
       get length() {
@@ -804,17 +1015,5 @@ describe("Round 2 Privacy, Share-Link Integrity & Media Security Guards", () => 
     await expect(
       clearDraftsCoordinated({}, failingRemoveStorage)
     ).rejects.toThrow("SecurityError");
-
-    // Sanity check direct top-level save/create helpers remain usable
-    const sanityEntry = createSavedDraftEntry(
-      "Sanity draft",
-      briefA,
-      undefined,
-      memoryStorage
-    );
-    await saveDraftCoordinated(sanityEntry, memoryStorage);
-    expect(
-      readDraftsSnapshot(memoryStorage).some((d) => d.rawText === "Sanity draft")
-    ).toBe(true);
   });
 });
