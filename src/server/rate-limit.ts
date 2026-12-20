@@ -1,3 +1,4 @@
+import { isIP } from "node:net";
 import { Ratelimit } from "@upstash/ratelimit";
 import { Redis } from "@upstash/redis";
 
@@ -83,15 +84,44 @@ function checkMemoryRateLimit(
   };
 }
 
-export function extractClientIp(headers: Headers): string {
-  const realIp = headers.get("x-real-ip")?.trim();
-  if (realIp) return realIp;
+function parseValidIp(candidate: string | null | undefined): string | null {
+  if (!candidate) return null;
+  const cleaned = candidate.trim().replace(/^\[|\]$/g, "");
+  if (!cleaned || cleaned.length > 64) return null;
+  return isIP(cleaned) !== 0 ? cleaned : null;
+}
 
-  const forwarded = headers.get("x-forwarded-for");
-  if (forwarded) {
-    const first = forwarded.split(",")[0]?.trim();
+/**
+ * Extracts client IP preferring trusted platform ingress headers
+ * (Vercel, Cloudflare, Fly.io) over client-spoofable forwarding headers.
+ */
+export function extractClientIp(headers: Headers): string {
+  // 1. Trusted platform ingress headers injected at the edge (cannot be forged by clients behind the edge)
+  const trustedHeaders = [
+    "x-vercel-forwarded-for",
+    "cf-connecting-ip",
+    "fly-client-ip",
+  ];
+  for (const name of trustedHeaders) {
+    const raw = headers.get(name);
+    if (!raw) continue;
+    const first = parseValidIp(raw.split(",")[0]);
     if (first) return first;
   }
+
+  // 2. Fallback for reverse proxies: prefer the rightmost proxy-appended entry in x-forwarded-for
+  const forwarded = headers.get("x-forwarded-for");
+  if (forwarded) {
+    const parts = forwarded.split(",").map((p) => p.trim()).filter(Boolean);
+    for (let i = parts.length - 1; i >= 0; i--) {
+      const valid = parseValidIp(parts[i]);
+      if (valid) return valid;
+    }
+  }
+
+  const realIp = parseValidIp(headers.get("x-real-ip"));
+  if (realIp) return realIp;
+
   return "anonymous";
 }
 
@@ -99,7 +129,8 @@ export async function checkEndpointRateLimit(
   headers: Headers,
   scope: string,
   maxRequests = 10,
-  windowMs = 60_000
+  windowMs = 60_000,
+  options?: { failClosedOnRedisError?: boolean }
 ): Promise<{
   allowed: boolean;
   remaining: number;
@@ -113,6 +144,9 @@ export async function checkEndpointRateLimit(
   const instance = getRedisLimiter(scope, maxRequests, windowMs);
 
   if (!instance) {
+    if (process.env.REQUIRE_DISTRIBUTED_RATE_LIMIT === "true") {
+      return { allowed: false, remaining: 0, resetMs: windowMs };
+    }
     return checkMemoryRateLimit(`${scope}:${ip}`, maxRequests, windowMs);
   }
 
@@ -124,6 +158,10 @@ export async function checkEndpointRateLimit(
       resetMs: Math.max(0, res.reset - Date.now()),
     };
   } catch {
+    // Fail closed for paid media routes when distributed Redis is configured but unreachable
+    if (options?.failClosedOnRedisError) {
+      return { allowed: false, remaining: 0, resetMs: windowMs };
+    }
     return checkMemoryRateLimit(`${scope}:${ip}`, maxRequests, windowMs);
   }
 }

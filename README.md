@@ -14,7 +14,7 @@
   <img src="https://img.shields.io/badge/TypeScript-Strict-111111?style=flat-square&logo=typescript&logoColor=white" alt="TypeScript Strict" />
   <img src="https://img.shields.io/badge/Tailwind_CSS-v4-111111?style=flat-square&logo=tailwindcss&logoColor=white" alt="Tailwind CSS v4" />
   <img src="https://img.shields.io/badge/Zod-v4-111111?style=flat-square&logo=zod&logoColor=white" alt="Zod v4" />
-  <img src="https://img.shields.io/badge/Tests-54%2F54_Passing-166534?style=flat-square" alt="Tests Passing" />
+  <img src="https://img.shields.io/badge/Tests-56%2F56_Passing-166534?style=flat-square" alt="Tests Passing" />
   <img src="https://img.shields.io/badge/Chrome_Extension-Manifest_V3-111111?style=flat-square&logo=googlechrome&logoColor=white" alt="Manifest V3 Extension" />
   <img src="https://img.shields.io/badge/Privacy-Zero_Retention-0F172A?style=flat-square" alt="Zero Server Retention" />
   <img src="https://img.shields.io/badge/Offline-Deterministic_Scanner-1E293B?style=flat-square" alt="Offline Deterministic Scanner" />
@@ -162,7 +162,7 @@ Audit client messages directly inside **WhatsApp Web**, **Gmail**, **Slack**, **
 | **Typography** | `Instrument Serif` (hero display), `Plus Jakarta Sans` (UI & headings), `JetBrains Mono` (offsets, receipts, scores) |
 | **Validation & AI** | Zod v4 (`z.toJSONSchema()`), `@google/genai` (`gemini-3.5-flash-lite`, `gemini-3.8-flash`, `gemini-4-hydrogen`), Groq (`openai/gpt-oss-120b` strict JSON, `qwen/qwen3.8-27b`, `whisper-large-v3-turbo`), OpenRouter |
 | **Rate Limiting & Archives** | Upstash Redis (`@upstash/ratelimit`, `@upstash/redis`) with bounded in-memory fallback, `jszip` |
-| **Testing & Quality** | Vitest 5 (`54/54` tests across 7 suites), ESLint 9, `tsc --noEmit` |
+| **Testing & Quality** | Vitest 5 (`56/56` tests across 7 suites), ESLint 9, `tsc --noEmit` |
 | **SEO / GEO / AEO** | Canonical domain `https://briefready.zekoylabs.cv`, `public/llms.txt`, AI-crawler-aware `robots.ts`, `sitemap.xml`, `@graph` JSON-LD (`Organization`, `WebSite`, `SoftwareApplication`, `HowTo`, `FAQPage`), OpenGraph `og-image.jpg` |
 
 ---
@@ -199,7 +199,7 @@ Audit client messages directly inside **WhatsApp Web**, **Gmail**, **Slack**, **
 3. Click any **Receipt** pill or **Contradiction** quote on the right to jump straight to the highlighted phrase in the original message on the left.
 4. Open **Editable Brief** -> edit any `To be confirmed` field or **Deliverables Checklist** item -> watch the Readiness Score update live -> click **Copy Brief & Checklist**.
 5. Open **Questions** -> edit any question or toggle `P0`/`P1` -> click **Copy for WhatsApp** or **Share Proof Link**.
-6. Run `npm test && npm run typecheck && npm run build` locally to verify all 54 automated tests and strict TypeScript build pass with zero errors.
+6. Run `npm test && npm run typecheck && npm run build` locally to verify all 56 automated tests and strict TypeScript build pass with zero errors.
 
 ---
 
@@ -247,7 +247,7 @@ BriefReady/
 │   │   └── app-url.ts           # Canonical production URL resolver
 │   ├── server/                  # Provider adapters (Gemini, Groq, OpenRouter), rate-limit
 │   └── proxy.ts                 # Next.js 16 per-request CSP nonce proxy
-└── tests/                       # 7 Vitest suites (54 tests)
+└── tests/                       # 7 Vitest suites (56 tests)
 ```
 
 ---

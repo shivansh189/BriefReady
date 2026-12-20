@@ -52,6 +52,7 @@ export interface DeliverableChecklistItem {
   blockerNote: string | null;
   sourceItemId: string | null;
   isCustom?: boolean;
+  isTitleEdited?: boolean;
 }
 
 export interface CompiledBrief {
@@ -478,14 +479,22 @@ export function buildOfflineDeterministicBrief(
   const lexicalMatches = scanAmbiguities(sourceText, customRiskTerms);
   const items: VerifiedBriefItem[] = [];
 
-  // 1. Deliverables (artifact, platform, explicit page/screen count)
+  // 1. Deliverables (artifact, platform, explicit page/screen count in same clause)
   const deliverableMatch =
     /\b(?:\d+-page\s+)?(?:website|web app|mobile app|android app|ios app|landing page|e-?commerce store|marketplace|dashboard|portal|redesign|site)\b/i.exec(
       sourceText
     );
-  const pageCountMatch = /\b(\d+)\s+(?:pages?|screens?|views?)\b/i.exec(
-    sourceText
-  );
+  const pageCountMatch = (() => {
+    if (!deliverableMatch) return null;
+    const matchStart = deliverableMatch.index;
+    const matchEnd = matchStart + deliverableMatch[0].length;
+    const clauseBeforeRaw = sourceText.slice(Math.max(0, matchStart - 40), matchStart);
+    const clauseAfterRaw = sourceText.slice(matchEnd, Math.min(sourceText.length, matchEnd + 40));
+    const clauseBefore = clauseBeforeRaw.split(/[.!?\n]/).pop() ?? "";
+    const clauseAfter = clauseAfterRaw.split(/[.!?\n]/)[0] ?? "";
+    const localClause = `${clauseBefore}${deliverableMatch[0]}${clauseAfter}`;
+    return /\b(\d+)\s+(?:pages?|screens?|views?)\b/i.exec(localClause);
+  })();
   const platformMatch = /\b(?:ios and android|android and ios|web and mobile|ios|android)\b/i.exec(
     sourceText
   );
@@ -1046,14 +1055,27 @@ export function compileHybridBrief(params: {
 
   const { score, pillars } = computeReadinessScore(mergedItems);
 
-  const questions: ClientQuestion[] = [...aiCompiled.questions];
+  // Always preserve deterministic contradiction-resolution P0 questions at the front
+  // independently of whether the AI already asked a generic constraints question.
+  const contradictionQuestions = detBaseline.questions.filter((dq) =>
+    dq.id.startsWith("q-contradiction-")
+  );
+  const questions: ClientQuestion[] = [
+    ...contradictionQuestions,
+    ...aiCompiled.questions.filter(
+      (aq) => !contradictionQuestions.some((cq) => cq.id === aq.id)
+    ),
+  ];
   for (const dq of detBaseline.questions) {
     if (questions.length >= 7) break;
+    if (dq.id.startsWith("q-contradiction-")) continue;
     const item = mergedItems.find((i) => i.pillar === dq.pillar);
     if (
       item &&
       (item.status === "missing" || item.status === "unclear") &&
-      !questions.some((q) => q.pillar === dq.pillar)
+      !questions.some(
+        (q) => q.pillar === dq.pillar && !q.id.startsWith("q-contradiction-")
+      )
     ) {
       questions.push(dq);
     }
@@ -1116,9 +1138,11 @@ export function applyManualOverride(
         updatedItem.status === "user_confirmed";
       return {
         ...chk,
-        title: isResolved
-          ? `${updatedItem.label}: ${updatedItem.claim}`
-          : `${updatedItem.label}: To be confirmed`,
+        title: chk.isTitleEdited
+          ? chk.title
+          : isResolved
+            ? `${updatedItem.label}: ${updatedItem.claim}`
+            : `${updatedItem.label}: To be confirmed`,
         status:
           chk.status === "done" && isResolved
             ? "done"
@@ -1185,21 +1209,29 @@ export function toggleChecklistItemDone(
   checklistId: string
 ): CompiledBrief {
   const current = brief.checklist ?? buildDeliverablesChecklist(brief.items);
+  let changed = false;
   const nextChecklist: DeliverableChecklistItem[] = current.map((chk) => {
     if (chk.id !== checklistId) return chk;
+    const source = chk.sourceItemId
+      ? brief.items.find((i) => i.id === chk.sourceItemId)
+      : null;
+    const isResolved =
+      !source ||
+      source.status === "confirmed" ||
+      source.status === "user_confirmed";
+
+    // Prevent blocked / unresolved items from being marked as completed
+    if (chk.status === "blocked" || !isResolved) {
+      return chk;
+    }
+
+    changed = true;
     if (chk.status === "done") {
-      const source = chk.sourceItemId
-        ? brief.items.find((i) => i.id === chk.sourceItemId)
-        : null;
-      const isResolved =
-        !source ||
-        source.status === "confirmed" ||
-        source.status === "user_confirmed";
-      return { ...chk, status: isResolved ? "confirmed" : "blocked" };
+      return { ...chk, status: "confirmed" };
     }
     return { ...chk, status: "done" };
   });
-  return { ...brief, checklist: nextChecklist };
+  return changed ? { ...brief, checklist: nextChecklist } : brief;
 }
 
 export function addCustomChecklistItem(
@@ -1238,7 +1270,9 @@ export function updateChecklistItemTitle(
   return {
     ...brief,
     checklist: current.map((chk) =>
-      chk.id === checklistId ? { ...chk, title: trimmed } : chk
+      chk.id === checklistId
+        ? { ...chk, title: trimmed, isTitleEdited: true }
+        : chk
     ),
   };
 }

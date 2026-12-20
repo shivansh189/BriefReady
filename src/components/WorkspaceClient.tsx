@@ -92,9 +92,32 @@ interface SavedDraft {
   updatedAt: string;
   rawText: string;
   brief: CompiledBrief;
+  selectedQuestionIds?: string[];
 }
 
-function createSavedDraft(text: string, brief: CompiledBrief): SavedDraft {
+function deriveDefaultSelectedQuestionIds(brief: CompiledBrief): Set<string> {
+  const resolvedPillars = new Set(
+    brief.pillars
+      .filter((p) => p.status === "confirmed" || p.status === "user_confirmed")
+      .map((p) => p.pillar)
+  );
+  return new Set(
+    brief.questions
+      .filter(
+        (q) =>
+          q.id.startsWith("q-custom-") ||
+          q.id.startsWith("q-contradiction-") ||
+          !resolvedPillars.has(q.pillar)
+      )
+      .map((q) => q.id)
+  );
+}
+
+function createSavedDraft(
+  text: string,
+  brief: CompiledBrief,
+  selectedIds?: Set<string>
+): SavedDraft {
   return {
     id: `${Date.now()}`,
     title: brief.projectTitle,
@@ -104,6 +127,7 @@ function createSavedDraft(text: string, brief: CompiledBrief): SavedDraft {
     }),
     rawText: text,
     brief,
+    selectedQuestionIds: selectedIds ? Array.from(selectedIds) : undefined,
   };
 }
 
@@ -249,9 +273,7 @@ export function WorkspaceClient() {
         if (sharedBrief) {
           setRawText(sharedBrief.sourceText);
           setCompiledBrief(sharedBrief);
-          setSelectedQuestionIds(
-            new Set(sharedBrief.questions.map((q) => q.id))
-          );
+          setSelectedQuestionIds(deriveDefaultSelectedQuestionIds(sharedBrief));
           setIsEditingRaw(false);
           setMobilePane("audit");
         } else {
@@ -303,9 +325,22 @@ export function WorkspaceClient() {
       }
     };
     window.addEventListener("pointerdown", onPointerDown);
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === STORAGE_DRAFTS_KEY) {
+        try {
+          setSavedDrafts(
+            e.newValue ? (JSON.parse(e.newValue) as SavedDraft[]) : []
+          );
+        } catch {
+          // Ignore malformed cross-tab payload
+        }
+      }
+    };
+    window.addEventListener("storage", onStorage);
     return () => {
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("pointerdown", onPointerDown);
+      window.removeEventListener("storage", onStorage);
     };
   }, []);
 
@@ -322,14 +357,26 @@ export function WorkspaceClient() {
     }
   };
 
-  const persistDraft = (text: string, brief: CompiledBrief) => {
+  const persistDraft = (
+    text: string,
+    brief: CompiledBrief,
+    explicitSelectedIds?: Set<string>
+  ) => {
     if (!preferences.autoSaveDrafts) return;
     try {
-      const entry = createSavedDraft(text, brief);
-      const next = [entry, ...savedDrafts.filter((d) => d.rawText !== text)].slice(
-        0,
-        8
+      const latestRaw = localStorage.getItem(STORAGE_DRAFTS_KEY);
+      const latestStored: SavedDraft[] = latestRaw
+        ? (JSON.parse(latestRaw) as SavedDraft[])
+        : savedDrafts;
+      const entry = createSavedDraft(
+        text,
+        brief,
+        explicitSelectedIds ?? selectedQuestionIds
       );
+      const next = [
+        entry,
+        ...latestStored.filter((d) => d.rawText !== text),
+      ].slice(0, 8);
       setSavedDrafts(next);
       localStorage.setItem(STORAGE_DRAFTS_KEY, JSON.stringify(next));
     } catch {
@@ -338,12 +385,17 @@ export function WorkspaceClient() {
   };
 
   const deleteSavedDraft = (draftId: string) => {
-    const next = savedDrafts.filter((d) => d.id !== draftId);
-    setSavedDrafts(next);
     try {
+      const latestRaw = localStorage.getItem(STORAGE_DRAFTS_KEY);
+      const latestStored: SavedDraft[] = latestRaw
+        ? (JSON.parse(latestRaw) as SavedDraft[])
+        : savedDrafts;
+      const next = latestStored.filter((d) => d.id !== draftId);
+      setSavedDrafts(next);
       localStorage.setItem(STORAGE_DRAFTS_KEY, JSON.stringify(next));
     } catch {
-      // Ignore storage write errors
+      const next = savedDrafts.filter((d) => d.id !== draftId);
+      setSavedDrafts(next);
     }
   };
 
@@ -505,14 +557,13 @@ export function WorkspaceClient() {
             }
           : enrichedServerBrief;
 
+      const defaultSelected = deriveDefaultSelectedQuestionIds(restoredBrief);
       setCompiledBrief(restoredBrief);
-      setSelectedQuestionIds(
-        new Set(restoredBrief.questions.map((q) => q.id))
-      );
+      setSelectedQuestionIds(defaultSelected);
       setIsEditingRaw(false);
       setActiveTab("audit");
       setMobilePane("audit");
-      persistDraft(rawText, restoredBrief);
+      persistDraft(rawText, restoredBrief, defaultSelected);
     } catch (err) {
       setErrorMessage(
         err instanceof Error ? err.message : "Failed to audit brief."
@@ -538,8 +589,12 @@ export function WorkspaceClient() {
         helper.style.opacity = "0";
         document.body.appendChild(helper);
         helper.select();
-        document.execCommand("copy");
+        const copied = document.execCommand("copy");
         document.body.removeChild(helper);
+        if (!copied) {
+          setErrorMessage("Could not copy automatically. Select and copy manually.");
+          return;
+        }
         setCopiedTarget(label);
         setTimeout(() => setCopiedTarget(null), 1800);
       } catch {
@@ -551,8 +606,7 @@ export function WorkspaceClient() {
   const handleSaveOverride = (itemId: string, overrideValue = editDraftValue) => {
     if (!compiledBrief) return;
     const updated = applyManualOverride(compiledBrief, itemId, overrideValue);
-    setCompiledBrief(updated);
-    persistDraft(rawText, updated);
+    let nextSelected = selectedQuestionIds;
 
     const targetItem = updated.items.find((i) => i.id === itemId);
     if (targetItem) {
@@ -560,18 +614,23 @@ export function WorkspaceClient() {
         .filter((i) => i.pillar === targetItem.pillar)
         .every((i) => i.status === "confirmed" || i.status === "user_confirmed");
       if (pillarFullyConfirmed) {
-        setSelectedQuestionIds((prev) => {
-          const next = new Set(prev);
-          for (const q of updated.questions) {
-            if (q.pillar === targetItem.pillar && !q.id.startsWith("q-custom-")) {
-              next.delete(q.id);
-            }
+        const copy = new Set(selectedQuestionIds);
+        for (const q of updated.questions) {
+          if (
+            q.pillar === targetItem.pillar &&
+            !q.id.startsWith("q-custom-") &&
+            !q.id.startsWith("q-contradiction-")
+          ) {
+            copy.delete(q.id);
           }
-          return next;
-        });
+        }
+        nextSelected = copy;
+        setSelectedQuestionIds(copy);
       }
     }
 
+    setCompiledBrief(updated);
+    persistDraft(rawText, updated, nextSelected);
     setEditingItemId(null);
     setEditDraftValue("");
   };
@@ -670,7 +729,9 @@ export function WorkspaceClient() {
                               setRawText(d.rawText);
                               setCompiledBrief(d.brief);
                               setSelectedQuestionIds(
-                                new Set(d.brief.questions.map((q) => q.id))
+                                d.selectedQuestionIds
+                                  ? new Set(d.selectedQuestionIds)
+                                  : deriveDefaultSelectedQuestionIds(d.brief)
                               );
                               setIsEditingRaw(false);
                             }}
@@ -773,7 +834,9 @@ export function WorkspaceClient() {
                               setRawText(d.rawText);
                               setCompiledBrief(d.brief);
                               setSelectedQuestionIds(
-                                new Set(d.brief.questions.map((q) => q.id))
+                                d.selectedQuestionIds
+                                  ? new Set(d.selectedQuestionIds)
+                                  : deriveDefaultSelectedQuestionIds(d.brief)
                               );
                               setIsEditingRaw(false);
                             }}
@@ -1165,21 +1228,29 @@ export function WorkspaceClient() {
                                 {c.description}{" "}
                                 <span className="font-mono text-[11px]">
                                   (
-                                  <button
-                                    type="button"
-                                    onClick={() => jumpToQuote(`contra-${c.id}-a`)}
-                                    className="underline decoration-dotted underline-offset-2 hover:opacity-80"
-                                  >
-                                    &ldquo;{c.quoteA}&rdquo;
-                                  </button>{" "}
+                                  {c.spanA.end > c.spanA.start ? (
+                                    <button
+                                      type="button"
+                                      onClick={() => jumpToQuote(`contra-${c.id}-a`)}
+                                      className="underline decoration-dotted underline-offset-2 hover:opacity-80"
+                                    >
+                                      &ldquo;{c.quoteA}&rdquo;
+                                    </button>
+                                  ) : (
+                                    <span>&ldquo;{c.quoteA}&rdquo;</span>
+                                  )}{" "}
                                   vs{" "}
-                                  <button
-                                    type="button"
-                                    onClick={() => jumpToQuote(`contra-${c.id}-b`)}
-                                    className="underline decoration-dotted underline-offset-2 hover:opacity-80"
-                                  >
-                                    &ldquo;{c.quoteB}&rdquo;
-                                  </button>
+                                  {c.spanB.end > c.spanB.start ? (
+                                    <button
+                                      type="button"
+                                      onClick={() => jumpToQuote(`contra-${c.id}-b`)}
+                                      className="underline decoration-dotted underline-offset-2 hover:opacity-80"
+                                    >
+                                      &ldquo;{c.quoteB}&rdquo;
+                                    </button>
+                                  ) : (
+                                    <span>&ldquo;{c.quoteB}&rdquo;</span>
+                                  )}
                                   )
                                 </span>
                               </div>
@@ -1603,11 +1674,20 @@ export function WorkspaceClient() {
                                     key={chk.id}
                                     className="flex items-start gap-3 rounded-xl border border-hairline bg-surface p-3 transition hover:border-strong"
                                   >
-                                    <div className="pt-0.5">
+                                    <div
+                                      className="pt-0.5"
+                                      title={
+                                        chk.status === "blocked"
+                                          ? "Resolve this specification first before marking complete"
+                                          : undefined
+                                      }
+                                    >
                                       <Checkbox
                                         aria-label={`Mark deliverable ${chk.title}`}
                                         checked={isDone}
+                                        disabled={chk.status === "blocked"}
                                         onCheckedChange={() => {
+                                          if (chk.status === "blocked") return;
                                           const updated = toggleChecklistItemDone(
                                             compiledBrief,
                                             chk.id

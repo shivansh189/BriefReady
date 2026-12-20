@@ -19,7 +19,8 @@ export async function POST(request: NextRequest) {
       request.headers,
       "extract-image",
       10,
-      60_000
+      60_000,
+      { failClosedOnRedisError: true }
     );
     if (!rate.allowed) {
       return NextResponse.json(

@@ -81,14 +81,20 @@ export function XRaySourcePane({
   );
   const allowedPiiCount = allPii.maskedCount - piiPreview.maskedCount;
 
-  const highlightSpans = useMemo<HighlightSpan[]>(() => {
-    if (!compiledBrief) return [];
+  const { highlightSpans, spanAliasMap } = useMemo<{
+    highlightSpans: HighlightSpan[];
+    spanAliasMap: Record<string, string>;
+  }>(() => {
+    if (!compiledBrief) return { highlightSpans: [], spanAliasMap: {} };
 
     const candidates: HighlightSpan[] = [];
+    const contradictionTargets: Array<{ id: string; start: number; end: number }> = [];
 
     for (const item of compiledBrief.items) {
       if (
         item.quoteSpan &&
+        item.quoteSpan.end > item.quoteSpan.start &&
+        item.quoteSpan.end <= compiledBrief.sourceText.length &&
         (item.status === "confirmed" || item.status === "unclear")
       ) {
         candidates.push({
@@ -106,37 +112,51 @@ export function XRaySourcePane({
     }
 
     for (const c of compiledBrief.contradictions) {
-      candidates.push(
-        {
-          id: `contra-${c.id}-a`,
+      if (
+        c.spanA.end > c.spanA.start &&
+        c.spanA.end <= compiledBrief.sourceText.length
+      ) {
+        const idA = `contra-${c.id}-a`;
+        contradictionTargets.push({ id: idA, start: c.spanA.start, end: c.spanA.end });
+        candidates.push({
+          id: idA,
           start: c.spanA.start,
           end: c.spanA.end,
           kind: "unclear",
           tooltip: `Conflict (${c.title}): "${c.quoteA}" conflicts with "${c.quoteB}"`,
-        },
-        {
-          id: `contra-${c.id}-b`,
+        });
+      }
+      if (
+        c.spanB.end > c.spanB.start &&
+        c.spanB.end <= compiledBrief.sourceText.length
+      ) {
+        const idB = `contra-${c.id}-b`;
+        contradictionTargets.push({ id: idB, start: c.spanB.start, end: c.spanB.end });
+        candidates.push({
+          id: idB,
           start: c.spanB.start,
           end: c.spanB.end,
           kind: "unclear",
           tooltip: `Conflict (${c.title}): "${c.quoteB}" conflicts with "${c.quoteA}"`,
-        }
-      );
+        });
+      }
     }
 
     for (const lex of compiledBrief.lexicalMatches) {
-      candidates.push({
-        id: lex.id,
-        start: lex.start,
-        end: lex.end,
-        kind: "unclear",
-        tooltip: `${CATEGORY_LABELS[lex.category]}: ${lex.riskReason}`,
-      });
+      if (lex.end > lex.start && lex.end <= compiledBrief.sourceText.length) {
+        candidates.push({
+          id: lex.id,
+          start: lex.start,
+          end: lex.end,
+          kind: "unclear",
+          tooltip: `${CATEGORY_LABELS[lex.category]}: ${lex.riskReason}`,
+        });
+      }
     }
 
     const piiSpans: HighlightSpan[] = [];
     if (piiEnabled) {
-      const sourcePii = maskPii(compiledBrief.sourceText, allowedPiiValues);
+      const sourcePii = maskPii(compiledBrief.sourceText);
       for (const rep of sourcePii.replacements) {
         piiSpans.push({
           id: `pii-${rep.originalStart}-${rep.originalEnd}`,
@@ -215,8 +235,29 @@ export function XRaySourcePane({
         pCursor = p.end;
       }
     }
+    const buildAliasMap = (spans: HighlightSpan[]): Record<string, string> => {
+      const map: Record<string, string> = {};
+      for (const target of contradictionTargets) {
+        const direct = spans.find((s) => s.id === target.id);
+        if (direct) {
+          map[target.id] = direct.id;
+          continue;
+        }
+        const overlapping = spans.find(
+          (s) => s.start < target.end && s.end > target.start
+        );
+        if (overlapping) {
+          map[target.id] = overlapping.id;
+        }
+      }
+      return map;
+    };
+
     if (prioritySpans.length === 0) {
-      return baseNonOverlapping;
+      return {
+        highlightSpans: baseNonOverlapping,
+        spanAliasMap: buildAliasMap(baseNonOverlapping),
+      };
     }
 
     const result: HighlightSpan[] = [];
@@ -252,18 +293,25 @@ export function XRaySourcePane({
 
     result.push(...prioritySpans);
     result.sort((a, b) => a.start - b.start);
-    return result;
-  }, [compiledBrief, piiEnabled, allowedPiiValues]);
+    return {
+      highlightSpans: result,
+      spanAliasMap: buildAliasMap(result),
+    };
+  }, [compiledBrief, piiEnabled]);
+
+  const resolvedHighlightId = activeHighlightId
+    ? spanAliasMap[activeHighlightId] ?? activeHighlightId
+    : null;
 
   useEffect(() => {
-    if (!activeHighlightId) return;
+    if (!resolvedHighlightId) return;
     const el =
-      spanRefs.current[activeHighlightId] ||
-      spanRefs.current[`item-${activeHighlightId}`];
+      spanRefs.current[resolvedHighlightId] ||
+      spanRefs.current[`item-${resolvedHighlightId}`];
     if (el) {
       el.scrollIntoView({ behavior: "smooth", block: "center" });
     }
-  }, [activeHighlightId]);
+  }, [resolvedHighlightId]);
 
   const showAnnotated = Boolean(compiledBrief && !isEditingRaw);
 
@@ -509,9 +557,9 @@ export function XRaySourcePane({
                   }
 
                   const isActive =
-                    activeHighlightId === span.id ||
+                    resolvedHighlightId === span.id ||
                     (span.linkedItemId &&
-                      activeHighlightId === `item-${span.linkedItemId}`);
+                      resolvedHighlightId === `item-${span.linkedItemId}`);
 
                   const originalSlice = text.slice(span.start, span.end);
                   const isPiiAllowedForApi =

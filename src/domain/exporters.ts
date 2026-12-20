@@ -108,7 +108,11 @@ export function formatMarkdownBrief(brief: CompiledBrief): string {
     const pillarLabel = PILLAR_META[item.pillar].label;
     lines.push(`- **[${statusTag(item.status)}] ${pillarLabel} (${item.label}):** ${item.claim}`);
     if (item.verbatimQuote) {
-      lines.push(`  - Receipt: \`"${item.verbatimQuote}"\``);
+      const quoteLabel =
+        item.status === "user_confirmed"
+          ? "Original source quote (before manual override)"
+          : "Receipt";
+      lines.push(`  - ${quoteLabel}: \`"${item.verbatimQuote}"\``);
     }
     if (item.riskNote && item.status !== "confirmed") {
       lines.push(`  - Note: ${item.riskNote}`);
@@ -160,7 +164,11 @@ export function formatEditableBriefAndChecklist(brief: CompiledBrief): string {
       `- [${statusTag(item.status)}] ${pillarLabel} (${item.label}): ${item.claim}`
     );
     if (item.verbatimQuote) {
-      lines.push(`  Client quote: "${item.verbatimQuote}"`);
+      const quoteLabel =
+        item.status === "user_confirmed"
+          ? "Original source quote (before manual override)"
+          : "Client quote";
+      lines.push(`  ${quoteLabel}: "${item.verbatimQuote}"`);
     }
   }
 

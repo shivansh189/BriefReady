@@ -1,5 +1,9 @@
+import { createHash } from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
-import { isAllowedAudioUpload } from "@/server/media-safety";
+import {
+  isAllowedAudioUpload,
+  isValidAudioMagicBytes,
+} from "@/server/media-safety";
 import { checkEndpointRateLimit } from "@/server/rate-limit";
 
 const NO_STORE_HEADERS = { "Cache-Control": "no-store" };
@@ -15,7 +19,8 @@ export async function POST(request: NextRequest) {
       request.headers,
       "transcribe",
       10,
-      60_000
+      60_000,
+      { failClosedOnRedisError: true }
     );
     if (!rate.allowed) {
       return NextResponse.json(
@@ -74,8 +79,25 @@ export async function POST(request: NextRequest) {
   }
 
   try {
+    const arrayBuffer = await file.arrayBuffer();
+    const bytes = new Uint8Array(arrayBuffer);
+    if (!isValidAudioMagicBytes(bytes, file.name || "", file.type || "")) {
+      return NextResponse.json(
+        { error: "Audio file signature does not match a supported audio format." },
+        { status: 415, headers: NO_STORE_HEADERS }
+      );
+    }
+
+    const idempotencyKey = createHash("sha256")
+      .update(bytes)
+      .digest("hex")
+      .slice(0, 32);
+    const verifiedBlob = new Blob([arrayBuffer], {
+      type: file.type || "audio/webm",
+    });
+
     const upstreamForm = new FormData();
-    upstreamForm.append("file", file, file.name || "voice-note.webm");
+    upstreamForm.append("file", verifiedBlob, file.name || "voice-note.webm");
     upstreamForm.append("model", "whisper-large-v3-turbo");
     upstreamForm.append("response_format", "json");
 
@@ -85,6 +107,7 @@ export async function POST(request: NextRequest) {
         method: "POST",
         headers: {
           Authorization: `Bearer ${groqKey}`,
+          "Idempotency-Key": idempotencyKey,
         },
         signal: AbortSignal.timeout(30_000),
         body: upstreamForm,
@@ -119,7 +142,19 @@ export async function POST(request: NextRequest) {
       { text: text.slice(0, 8000), engine: "whisper-large-v3-turbo" },
       { status: 200, headers: NO_STORE_HEADERS }
     );
-  } catch {
+  } catch (err) {
+    const isTimeout =
+      err instanceof Error &&
+      (err.name === "TimeoutError" || err.name === "AbortError");
+    if (isTimeout) {
+      return NextResponse.json(
+        {
+          error:
+            "Transcription timed out while awaiting upstream completion. Avoid immediately resubmitting the same recording to prevent duplicate processing, or use Live Dictation.",
+        },
+        { status: 504, headers: NO_STORE_HEADERS }
+      );
+    }
     return NextResponse.json(
       { error: "Unable to reach transcription service." },
       { status: 502, headers: NO_STORE_HEADERS }
