@@ -1,5 +1,5 @@
 import { ClientQuestion, PILLAR_META } from "./schemas";
-import { CompiledBrief } from "./verifier";
+import { buildDeliverablesChecklist, CompiledBrief } from "./verifier";
 
 function statusTag(status: string): string {
   switch (status) {
@@ -108,11 +108,28 @@ export function formatMarkdownBrief(brief: CompiledBrief): string {
     const pillarLabel = PILLAR_META[item.pillar].label;
     lines.push(`- **[${statusTag(item.status)}] ${pillarLabel} (${item.label}):** ${item.claim}`);
     if (item.verbatimQuote) {
-      lines.push(`  - Receipt: \`"${item.verbatimQuote}"\``);
+      const quoteLabel =
+        item.status === "user_confirmed"
+          ? "Original source quote (before manual override)"
+          : "Receipt";
+      lines.push(`  - ${quoteLabel}: \`"${item.verbatimQuote}"\``);
     }
     if (item.riskNote && item.status !== "confirmed") {
       lines.push(`  - Note: ${item.riskNote}`);
     }
+  }
+
+  const checklist = brief.checklist ?? buildDeliverablesChecklist(brief.items);
+  lines.push("", "## Deliverables Checklist", "");
+  for (const chk of checklist) {
+    const mark = chk.status === "done" ? "x" : " ";
+    const suffix =
+      chk.status === "done"
+        ? " _(Completed)_"
+        : chk.status === "confirmed"
+          ? " _(Confirmed)_"
+          : " _(Blocked - To be confirmed)_";
+    lines.push(`- [${mark}] ${chk.title}${suffix}`);
   }
 
   if (brief.contradictions.length > 0) {
@@ -125,6 +142,46 @@ export function formatMarkdownBrief(brief: CompiledBrief): string {
   lines.push("", "## Open Client Questions", "");
   for (const q of brief.questions) {
     lines.push(`- [ ] **[${q.priority}]** ${q.question}`);
+  }
+
+  return lines.join("\n");
+}
+
+export function formatEditableBriefAndChecklist(brief: CompiledBrief): string {
+  const checklist = brief.checklist ?? buildDeliverablesChecklist(brief.items);
+  const lines: string[] = [
+    `PROJECT BRIEF: ${brief.projectTitle}`,
+    `Readiness: ${brief.readinessScore}% (${brief.providerLabel})`,
+    "",
+    brief.summary,
+    "",
+    "CONFIRMED & OPEN SCOPE:",
+  ];
+
+  for (const item of brief.items) {
+    const pillarLabel = PILLAR_META[item.pillar].label;
+    lines.push(
+      `- [${statusTag(item.status)}] ${pillarLabel} (${item.label}): ${item.claim}`
+    );
+    if (item.verbatimQuote) {
+      const quoteLabel =
+        item.status === "user_confirmed"
+          ? "Original source quote (before manual override)"
+          : "Client quote";
+      lines.push(`  ${quoteLabel}: "${item.verbatimQuote}"`);
+    }
+  }
+
+  lines.push("", "DELIVERABLES CHECKLIST:");
+  for (const chk of checklist) {
+    const box = chk.status === "done" ? "[x]" : "[ ]";
+    const state =
+      chk.status === "done"
+        ? "Done"
+        : chk.status === "confirmed"
+          ? "Ready"
+          : "Blocked: To be confirmed";
+    lines.push(`${box} ${chk.title} (${state})`);
   }
 
   return lines.join("\n");

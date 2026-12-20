@@ -11,9 +11,12 @@ import {
   Edit2,
   GitCompareArrows,
   Link2,
+  ListChecks,
   MoreHorizontal,
   Plug,
+  Plus,
   Printer,
+  RotateCcw,
   Settings,
   Share2,
   ShieldAlert,
@@ -27,6 +30,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { extractDesignTokens } from "@/domain/design-tokens";
 import { assessCommercialRisk } from "@/domain/estimator";
 import {
+  formatEditableBriefAndChecklist,
   formatEmailQuestions,
   formatJiraTasks,
   formatMarkdownBrief,
@@ -55,8 +59,15 @@ import { scanAmbiguities } from "@/domain/scanner";
 import { PILLAR_META } from "@/domain/schemas";
 import {
   CompiledBrief,
+  addCustomChecklistItem,
   applyManualOverride,
+  buildDeliverablesChecklist,
   buildOfflineDeterministicBrief,
+  removeCustomChecklistItem,
+  toggleChecklistItemDone,
+  updateBriefMetadata,
+  updateChecklistItemTitle,
+  updateClientQuestion,
 } from "@/domain/verifier";
 import { BrandMark } from "./BrandMark";
 import { ChatImportDialog } from "./ChatImportDialog";
@@ -81,9 +92,32 @@ interface SavedDraft {
   updatedAt: string;
   rawText: string;
   brief: CompiledBrief;
+  selectedQuestionIds?: string[];
 }
 
-function createSavedDraft(text: string, brief: CompiledBrief): SavedDraft {
+function deriveDefaultSelectedQuestionIds(brief: CompiledBrief): Set<string> {
+  const resolvedPillars = new Set(
+    brief.pillars
+      .filter((p) => p.status === "confirmed" || p.status === "user_confirmed")
+      .map((p) => p.pillar)
+  );
+  return new Set(
+    brief.questions
+      .filter(
+        (q) =>
+          q.id.startsWith("q-custom-") ||
+          q.id.startsWith("q-contradiction-") ||
+          !resolvedPillars.has(q.pillar)
+      )
+      .map((q) => q.id)
+  );
+}
+
+function createSavedDraft(
+  text: string,
+  brief: CompiledBrief,
+  selectedIds?: Set<string>
+): SavedDraft {
   return {
     id: `${Date.now()}`,
     title: brief.projectTitle,
@@ -93,6 +127,7 @@ function createSavedDraft(text: string, brief: CompiledBrief): SavedDraft {
     }),
     rawText: text,
     brief,
+    selectedQuestionIds: selectedIds ? Array.from(selectedIds) : undefined,
   };
 }
 
@@ -187,6 +222,14 @@ export function WorkspaceClient() {
 
   const [editingItemId, setEditingItemId] = useState<string | null>(null);
   const [editDraftValue, setEditDraftValue] = useState("");
+  const [editingMeta, setEditingMeta] = useState(false);
+  const [editTitleValue, setEditTitleValue] = useState("");
+  const [editSummaryValue, setEditSummaryValue] = useState("");
+  const [editingQuestionId, setEditingQuestionId] = useState<string | null>(null);
+  const [editQuestionValue, setEditQuestionValue] = useState("");
+  const [newChecklistText, setNewChecklistText] = useState("");
+  const [editingChecklistId, setEditingChecklistId] = useState<string | null>(null);
+  const [editChecklistValue, setEditChecklistValue] = useState("");
 
   const [selectedQuestionIds, setSelectedQuestionIds] = useState<Set<string>>(
     new Set()
@@ -230,9 +273,7 @@ export function WorkspaceClient() {
         if (sharedBrief) {
           setRawText(sharedBrief.sourceText);
           setCompiledBrief(sharedBrief);
-          setSelectedQuestionIds(
-            new Set(sharedBrief.questions.map((q) => q.id))
-          );
+          setSelectedQuestionIds(deriveDefaultSelectedQuestionIds(sharedBrief));
           setIsEditingRaw(false);
           setMobilePane("audit");
         } else {
@@ -284,9 +325,22 @@ export function WorkspaceClient() {
       }
     };
     window.addEventListener("pointerdown", onPointerDown);
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === STORAGE_DRAFTS_KEY) {
+        try {
+          setSavedDrafts(
+            e.newValue ? (JSON.parse(e.newValue) as SavedDraft[]) : []
+          );
+        } catch {
+          // Ignore malformed cross-tab payload
+        }
+      }
+    };
+    window.addEventListener("storage", onStorage);
     return () => {
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("pointerdown", onPointerDown);
+      window.removeEventListener("storage", onStorage);
     };
   }, []);
 
@@ -303,14 +357,26 @@ export function WorkspaceClient() {
     }
   };
 
-  const persistDraft = (text: string, brief: CompiledBrief) => {
+  const persistDraft = (
+    text: string,
+    brief: CompiledBrief,
+    explicitSelectedIds?: Set<string>
+  ) => {
     if (!preferences.autoSaveDrafts) return;
     try {
-      const entry = createSavedDraft(text, brief);
-      const next = [entry, ...savedDrafts.filter((d) => d.rawText !== text)].slice(
-        0,
-        8
+      const latestRaw = localStorage.getItem(STORAGE_DRAFTS_KEY);
+      const latestStored: SavedDraft[] = latestRaw
+        ? (JSON.parse(latestRaw) as SavedDraft[])
+        : savedDrafts;
+      const entry = createSavedDraft(
+        text,
+        brief,
+        explicitSelectedIds ?? selectedQuestionIds
       );
+      const next = [
+        entry,
+        ...latestStored.filter((d) => d.rawText !== text),
+      ].slice(0, 8);
       setSavedDrafts(next);
       localStorage.setItem(STORAGE_DRAFTS_KEY, JSON.stringify(next));
     } catch {
@@ -319,12 +385,17 @@ export function WorkspaceClient() {
   };
 
   const deleteSavedDraft = (draftId: string) => {
-    const next = savedDrafts.filter((d) => d.id !== draftId);
-    setSavedDrafts(next);
     try {
+      const latestRaw = localStorage.getItem(STORAGE_DRAFTS_KEY);
+      const latestStored: SavedDraft[] = latestRaw
+        ? (JSON.parse(latestRaw) as SavedDraft[])
+        : savedDrafts;
+      const next = latestStored.filter((d) => d.id !== draftId);
+      setSavedDrafts(next);
       localStorage.setItem(STORAGE_DRAFTS_KEY, JSON.stringify(next));
     } catch {
-      // Ignore storage write errors
+      const next = savedDrafts.filter((d) => d.id !== draftId);
+      setSavedDrafts(next);
     }
   };
 
@@ -441,6 +512,35 @@ export function WorkspaceClient() {
                     )
                   : null,
               })),
+              checklist: (
+                enrichedServerBrief.checklist ??
+                buildDeliverablesChecklist(enrichedServerBrief.items)
+              ).map((chk) => ({
+                ...chk,
+                title: unmaskText(chk.title, piiResult.replacements),
+                blockerNote: chk.blockerNote
+                  ? unmaskText(chk.blockerNote, piiResult.replacements)
+                  : null,
+              })),
+              contradictions: enrichedServerBrief.contradictions.map((c) => {
+                const remappedA = remapSpanToOriginal(
+                  c.spanA.start,
+                  c.spanA.end,
+                  piiResult.replacements
+                );
+                const remappedB = remapSpanToOriginal(
+                  c.spanB.start,
+                  c.spanB.end,
+                  piiResult.replacements
+                );
+                return {
+                  ...c,
+                  quoteA: unmaskText(c.quoteA, piiResult.replacements),
+                  quoteB: unmaskText(c.quoteB, piiResult.replacements),
+                  spanA: remappedA,
+                  spanB: remappedB,
+                };
+              }),
               lexicalMatches: enrichedServerBrief.lexicalMatches.map((lex) => {
                 const remapped = remapSpanToOriginal(
                   lex.start,
@@ -457,14 +557,13 @@ export function WorkspaceClient() {
             }
           : enrichedServerBrief;
 
+      const defaultSelected = deriveDefaultSelectedQuestionIds(restoredBrief);
       setCompiledBrief(restoredBrief);
-      setSelectedQuestionIds(
-        new Set(restoredBrief.questions.map((q) => q.id))
-      );
+      setSelectedQuestionIds(defaultSelected);
       setIsEditingRaw(false);
       setActiveTab("audit");
       setMobilePane("audit");
-      persistDraft(rawText, restoredBrief);
+      persistDraft(rawText, restoredBrief, defaultSelected);
     } catch (err) {
       setErrorMessage(
         err instanceof Error ? err.message : "Failed to audit brief."
@@ -482,17 +581,92 @@ export function WorkspaceClient() {
       setCopiedTarget(label);
       setTimeout(() => setCopiedTarget(null), 1800);
     } catch {
-      // Clipboard fallback ignored
+      try {
+        const helper = document.createElement("textarea");
+        helper.value = content;
+        helper.setAttribute("readonly", "");
+        helper.style.position = "fixed";
+        helper.style.opacity = "0";
+        document.body.appendChild(helper);
+        helper.select();
+        const copied = document.execCommand("copy");
+        document.body.removeChild(helper);
+        if (!copied) {
+          setErrorMessage("Could not copy automatically. Select and copy manually.");
+          return;
+        }
+        setCopiedTarget(label);
+        setTimeout(() => setCopiedTarget(null), 1800);
+      } catch {
+        setErrorMessage("Could not copy automatically. Select and copy manually.");
+      }
     }
   };
 
-  const handleSaveOverride = (itemId: string) => {
+  const handleSaveOverride = (itemId: string, overrideValue = editDraftValue) => {
     if (!compiledBrief) return;
-    const updated = applyManualOverride(compiledBrief, itemId, editDraftValue);
+    const updated = applyManualOverride(compiledBrief, itemId, overrideValue);
+    let nextSelected = selectedQuestionIds;
+
+    const targetItem = updated.items.find((i) => i.id === itemId);
+    if (targetItem) {
+      const pillarFullyConfirmed = updated.items
+        .filter((i) => i.pillar === targetItem.pillar)
+        .every((i) => i.status === "confirmed" || i.status === "user_confirmed");
+      if (pillarFullyConfirmed) {
+        const copy = new Set(selectedQuestionIds);
+        for (const q of updated.questions) {
+          if (
+            q.pillar === targetItem.pillar &&
+            !q.id.startsWith("q-custom-") &&
+            !q.id.startsWith("q-contradiction-")
+          ) {
+            copy.delete(q.id);
+          }
+        }
+        nextSelected = copy;
+        setSelectedQuestionIds(copy);
+      }
+    }
+
     setCompiledBrief(updated);
-    persistDraft(rawText, updated);
+    persistDraft(rawText, updated, nextSelected);
     setEditingItemId(null);
     setEditDraftValue("");
+  };
+
+  const handleSaveBriefMeta = () => {
+    if (!compiledBrief) return;
+    const updated = updateBriefMetadata(compiledBrief, {
+      projectTitle: editTitleValue,
+      summary: editSummaryValue,
+    });
+    setCompiledBrief(updated);
+    persistDraft(rawText, updated);
+    setEditingMeta(false);
+  };
+
+  const handleSaveQuestionEdit = (questionId: string) => {
+    if (!compiledBrief) return;
+    const updated = updateClientQuestion(compiledBrief, questionId, {
+      question: editQuestionValue,
+    });
+    setCompiledBrief(updated);
+    persistDraft(rawText, updated);
+    setEditingQuestionId(null);
+    setEditQuestionValue("");
+  };
+
+  const handleToggleQuestionPriority = (
+    questionId: string,
+    currentPriority: "P0" | "P1"
+  ) => {
+    if (!compiledBrief) return;
+    const updated = updateClientQuestion(compiledBrief, questionId, {
+      priority: currentPriority === "P0" ? "P1" : "P0",
+    });
+    setCompiledBrief(updated);
+    persistDraft(rawText, updated);
   };
 
   const jumpToQuote = (spanId: string) => {
@@ -555,7 +729,9 @@ export function WorkspaceClient() {
                               setRawText(d.rawText);
                               setCompiledBrief(d.brief);
                               setSelectedQuestionIds(
-                                new Set(d.brief.questions.map((q) => q.id))
+                                d.selectedQuestionIds
+                                  ? new Set(d.selectedQuestionIds)
+                                  : deriveDefaultSelectedQuestionIds(d.brief)
                               );
                               setIsEditingRaw(false);
                             }}
@@ -658,7 +834,9 @@ export function WorkspaceClient() {
                               setRawText(d.rawText);
                               setCompiledBrief(d.brief);
                               setSelectedQuestionIds(
-                                new Set(d.brief.questions.map((q) => q.id))
+                                d.selectedQuestionIds
+                                  ? new Set(d.selectedQuestionIds)
+                                  : deriveDefaultSelectedQuestionIds(d.brief)
                               );
                               setIsEditingRaw(false);
                             }}
@@ -924,7 +1102,11 @@ export function WorkspaceClient() {
                           <button
                             type="button"
                             onClick={() => {
-                              const url = `${window.location.origin}${window.location.pathname}${buildShareHash(compiledBrief)}`;
+                              const hash = buildShareHash(compiledBrief, {
+                                scrubPii: piiEnabled,
+                                allowlist: allowedPiiValues,
+                              });
+                              const url = `${window.location.origin}${window.location.pathname}${hash}`;
                               handleCopy("proof-link", url);
                             }}
                             className="tactile-btn inline-flex h-7 items-center gap-1.5 rounded-lg border border-hairline bg-surface px-2.5 text-[11px] font-medium text-ink hover:border-strong focus-visible:ring-2 focus-visible:ring-accent"
@@ -936,7 +1118,9 @@ export function WorkspaceClient() {
                             )}
                             <span>
                               {copiedTarget === "proof-link"
-                                ? "Proof Link Copied"
+                                ? piiEnabled
+                                  ? "PII-Safe Link Copied"
+                                  : "Proof Link Copied"
                                 : "Share Proof Link"}
                             </span>
                           </button>
@@ -1043,7 +1227,31 @@ export function WorkspaceClient() {
                                 <span className="font-semibold">{c.title}:</span>{" "}
                                 {c.description}{" "}
                                 <span className="font-mono text-[11px]">
-                                  (&ldquo;{c.quoteA}&rdquo; vs &ldquo;{c.quoteB}&rdquo;)
+                                  (
+                                  {c.spanA.end > c.spanA.start ? (
+                                    <button
+                                      type="button"
+                                      onClick={() => jumpToQuote(`contra-${c.id}-a`)}
+                                      className="underline decoration-dotted underline-offset-2 hover:opacity-80"
+                                    >
+                                      &ldquo;{c.quoteA}&rdquo;
+                                    </button>
+                                  ) : (
+                                    <span>&ldquo;{c.quoteA}&rdquo;</span>
+                                  )}{" "}
+                                  vs{" "}
+                                  {c.spanB.end > c.spanB.start ? (
+                                    <button
+                                      type="button"
+                                      onClick={() => jumpToQuote(`contra-${c.id}-b`)}
+                                      className="underline decoration-dotted underline-offset-2 hover:opacity-80"
+                                    >
+                                      &ldquo;{c.quoteB}&rdquo;
+                                    </button>
+                                  ) : (
+                                    <span>&ldquo;{c.quoteB}&rdquo;</span>
+                                  )}
+                                  )
                                 </span>
                               </div>
                             </div>
@@ -1194,92 +1402,427 @@ export function WorkspaceClient() {
                       ))}
                     </Tabs.Content>
 
-                    <Tabs.Content value="brief" className="space-y-2.5 p-3.5 sm:space-y-3 sm:p-5 lg:min-h-0 lg:flex-1 lg:overflow-y-auto">
-                      <p className="text-xs text-ink-secondary">
-                        Unresolved items stay locked as{" "}
-                        <code className="font-mono text-ink">
-                          To be confirmed
-                        </code>
-                        . Confirming a field inline records a{" "}
-                        <strong>Manual Override</strong> and updates your
-                        Readiness Score live.
-                      </p>
-
-                      {compiledBrief.items.map((item) => {
-                        const isEditing = editingItemId === item.id;
-                        return (
-                          <div
-                            key={item.id}
-                            className="rounded-xl border border-hairline bg-surface p-4"
+                    <Tabs.Content value="brief" className="space-y-4 p-3.5 sm:space-y-5 sm:p-5 lg:min-h-0 lg:flex-1 lg:overflow-y-auto">
+                      <div className="no-print flex flex-wrap items-center justify-between gap-2 border-b border-hairline pb-3">
+                        <p className="max-w-lg text-xs text-ink-secondary">
+                          Unresolved items stay locked as{" "}
+                          <code className="font-mono text-ink">
+                            To be confirmed
+                          </code>
+                          . Edit any field or deliverable inline and copy the
+                          updated brief + checklist anytime.
+                        </p>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handleCopy(
+                                "brief-checklist",
+                                formatEditableBriefAndChecklist(compiledBrief)
+                              )
+                            }
+                            className="tactile-btn inline-flex items-center gap-1.5 rounded-lg bg-accent px-3 py-1.5 text-xs font-medium text-accent-ink hover:opacity-90 focus-visible:ring-2 focus-visible:ring-accent"
                           >
-                            <div className="flex flex-wrap items-center justify-between gap-2">
-                              <span className="text-xs font-semibold text-ink">
-                                {PILLAR_META[item.pillar].label}: {item.label}
-                              </span>
-                              <div className="flex items-center gap-2">
-                                <EvidenceBadge status={item.status} />
-                                {!isEditing && (
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      setEditingItemId(item.id);
-                                      setEditDraftValue(
-                                        item.claim === "To be confirmed"
-                                          ? ""
-                                          : item.claim
-                                      );
+                            {copiedTarget === "brief-checklist" ? (
+                              <Check className="h-3.5 w-3.5" strokeWidth={1.5} />
+                            ) : (
+                              <Copy className="h-3.5 w-3.5" strokeWidth={1.5} />
+                            )}
+                            <span>
+                              {copiedTarget === "brief-checklist"
+                                ? "Brief & Checklist Copied"
+                                : "Copy Brief & Checklist"}
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingMeta(true);
+                              setEditTitleValue(compiledBrief.projectTitle);
+                              setEditSummaryValue(compiledBrief.summary);
+                            }}
+                            className="tactile-btn inline-flex items-center gap-1 rounded-lg border border-hairline bg-surface px-2.5 py-1.5 text-xs font-medium text-ink-secondary hover:border-strong hover:text-ink"
+                          >
+                            <Edit2 className="h-3 w-3" strokeWidth={1.5} />
+                            Edit Title
+                          </button>
+                        </div>
+                      </div>
+
+                      {editingMeta && (
+                        <div className="no-print space-y-2 rounded-xl border border-strong bg-subtle/40 p-3.5">
+                          <label className="block text-[11px] font-semibold uppercase tracking-wider text-ink-secondary">
+                            Brief Title &amp; Summary
+                          </label>
+                          <input
+                            type="text"
+                            value={editTitleValue}
+                            onChange={(e) => setEditTitleValue(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") handleSaveBriefMeta();
+                              if (e.key === "Escape") setEditingMeta(false);
+                            }}
+                            placeholder="Project brief title..."
+                            className="w-full rounded-lg border border-strong bg-surface px-3 py-1.5 text-sm font-medium text-ink focus-visible:ring-2 focus-visible:ring-accent"
+                          />
+                          <textarea
+                            rows={2}
+                            value={editSummaryValue}
+                            onChange={(e) => setEditSummaryValue(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Escape") setEditingMeta(false);
+                            }}
+                            placeholder="Short confirmed brief summary..."
+                            className="w-full rounded-lg border border-strong bg-surface px-3 py-1.5 text-xs text-ink focus-visible:ring-2 focus-visible:ring-accent"
+                          />
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={handleSaveBriefMeta}
+                              className="tactile-btn rounded-lg bg-accent px-3 py-1.5 text-xs font-medium text-accent-ink hover:opacity-90"
+                            >
+                              Save Brief Header
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setEditingMeta(false)}
+                              className="tactile-btn rounded-lg border border-hairline px-3 py-1.5 text-xs text-ink-secondary hover:bg-subtle"
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      <div className="space-y-2.5">
+                        <h3 className="text-xs font-semibold uppercase tracking-wider text-ink-secondary">
+                          Draft Brief Specifications
+                        </h3>
+                        {compiledBrief.items.map((item) => {
+                          const isEditing = editingItemId === item.id;
+                          return (
+                            <div
+                              key={item.id}
+                              className="rounded-xl border border-hairline bg-surface p-4"
+                            >
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <span className="text-xs font-semibold text-ink">
+                                  {PILLAR_META[item.pillar].label}: {item.label}
+                                </span>
+                                <div className="flex items-center gap-1.5">
+                                  <EvidenceBadge status={item.status} />
+                                  {!isEditing && item.status === "user_confirmed" && (
+                                    <button
+                                      type="button"
+                                      title="Reset back to To be confirmed"
+                                      onClick={() => handleSaveOverride(item.id, "")}
+                                      className="no-print tactile-btn inline-flex items-center gap-1 rounded-md border border-hairline px-2 py-1 text-[11px] font-medium text-ink-secondary hover:bg-subtle hover:text-ink"
+                                    >
+                                      <RotateCcw className="h-3 w-3" strokeWidth={1.5} />
+                                      Reset
+                                    </button>
+                                  )}
+                                  {!isEditing && (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setEditingItemId(item.id);
+                                        setEditDraftValue(
+                                          item.claim === "To be confirmed"
+                                            ? ""
+                                            : item.claim
+                                        );
+                                      }}
+                                      className="no-print tactile-btn inline-flex items-center gap-1 rounded-md border border-hairline px-2 py-1 text-[11px] font-medium text-ink-secondary hover:bg-subtle hover:text-ink focus-visible:ring-2 focus-visible:ring-accent"
+                                    >
+                                      <Edit2 className="h-3 w-3" strokeWidth={1.5} />
+                                      Edit
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+
+                              {isEditing ? (
+                                <div className="mt-3 flex flex-col gap-2 sm:flex-row">
+                                  <input
+                                    type="text"
+                                    value={editDraftValue}
+                                    onChange={(e) =>
+                                      setEditDraftValue(e.target.value)
+                                    }
+                                    onKeyDown={(e) => {
+                                      if (e.key === "Enter") {
+                                        e.preventDefault();
+                                        handleSaveOverride(item.id);
+                                      } else if (e.key === "Escape") {
+                                        setEditingItemId(null);
+                                      }
                                     }}
-                                    className="no-print tactile-btn inline-flex items-center gap-1 rounded-md border border-hairline px-2 py-1 text-[11px] font-medium text-ink-secondary hover:bg-subtle hover:text-ink focus-visible:ring-2 focus-visible:ring-accent"
-                                  >
-                                    <Edit2 className="h-3 w-3" strokeWidth={1.5} />
-                                    Edit
-                                  </button>
-                                )}
+                                    placeholder="Enter confirmed specification (leave empty for To be confirmed)..."
+                                    className="flex-1 rounded-lg border border-strong bg-subtle px-3 py-1.5 text-sm text-ink focus:bg-surface focus-visible:ring-2 focus-visible:ring-accent"
+                                  />
+                                  <div className="flex gap-2">
+                                    <button
+                                      type="button"
+                                      onClick={() => handleSaveOverride(item.id)}
+                                      className="tactile-btn rounded-lg bg-accent px-3 py-1.5 text-xs font-medium text-accent-ink hover:opacity-90"
+                                    >
+                                      Save Override
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setEditingItemId(null)}
+                                      className="tactile-btn rounded-lg border border-hairline px-3 py-1.5 text-xs text-ink-secondary hover:bg-subtle"
+                                    >
+                                      Cancel
+                                    </button>
+                                  </div>
+                                </div>
+                              ) : (
+                                <p
+                                  className={`mt-2 text-sm ${
+                                    item.status === "missing"
+                                      ? "font-mono text-[var(--ev-missing-ink)]"
+                                      : "text-ink"
+                                  }`}
+                                >
+                                  {item.claim}
+                                </p>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+
+                      {(() => {
+                        const checklist =
+                          compiledBrief.checklist ??
+                          buildDeliverablesChecklist(compiledBrief.items);
+                        const readyCount = checklist.filter(
+                          (c) => c.status === "confirmed" || c.status === "done"
+                        ).length;
+                        const blockedCount = checklist.filter(
+                          (c) => c.status === "blocked"
+                        ).length;
+                        return (
+                          <div className="space-y-2.5 border-t border-hairline pt-4">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex items-center gap-2">
+                                <ListChecks
+                                  className="h-4 w-4 text-ink-secondary"
+                                  strokeWidth={1.6}
+                                />
+                                <h3 className="text-xs font-semibold uppercase tracking-wider text-ink-secondary">
+                                  Editable Deliverables Checklist
+                                </h3>
+                              </div>
+                              <div className="flex items-center gap-2 font-mono text-[11px] tabular-nums">
+                                <span className="rounded bg-[var(--ev-confirmed-bg)] px-2 py-0.5 text-[var(--ev-confirmed-ink)]">
+                                  {readyCount} Ready
+                                </span>
+                                <span className="rounded bg-[var(--ev-unclear-bg)] px-2 py-0.5 text-[var(--ev-unclear-ink)]">
+                                  {blockedCount} Blocked
+                                </span>
                               </div>
                             </div>
 
-                            {isEditing ? (
-                              <div className="mt-3 flex flex-col gap-2 sm:flex-row">
-                                <input
-                                  type="text"
-                                  value={editDraftValue}
-                                  onChange={(e) =>
-                                    setEditDraftValue(e.target.value)
+                            <div className="no-print flex items-center gap-2">
+                              <input
+                                type="text"
+                                value={newChecklistText}
+                                onChange={(e) => setNewChecklistText(e.target.value)}
+                                onKeyDown={(e) => {
+                                  if (e.key === "Enter" && newChecklistText.trim()) {
+                                    e.preventDefault();
+                                    const updated = addCustomChecklistItem(
+                                      compiledBrief,
+                                      newChecklistText
+                                    );
+                                    setCompiledBrief(updated);
+                                    persistDraft(rawText, updated);
+                                    setNewChecklistText("");
                                   }
-                                  placeholder="Enter confirmed specification..."
-                                  className="flex-1 rounded-lg border border-strong bg-subtle px-3 py-1.5 text-sm text-ink focus:bg-surface focus-visible:ring-2 focus-visible:ring-accent"
-                                />
-                                <div className="flex gap-2">
-                                  <button
-                                    type="button"
-                                    onClick={() => handleSaveOverride(item.id)}
-                                    className="tactile-btn rounded-lg bg-accent px-3 py-1.5 text-xs font-medium text-accent-ink hover:opacity-90"
-                                  >
-                                    Save Override
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => setEditingItemId(null)}
-                                    className="tactile-btn rounded-lg border border-hairline px-3 py-1.5 text-xs text-ink-secondary hover:bg-subtle"
-                                  >
-                                    Cancel
-                                  </button>
-                                </div>
-                              </div>
-                            ) : (
-                              <p
-                                className={`mt-2 text-sm ${
-                                  item.status === "missing"
-                                    ? "font-mono text-[var(--ev-missing-ink)]"
-                                    : "text-ink"
-                                }`}
+                                }}
+                                placeholder="Add a confirmed deliverable or milestone item..."
+                                className="flex-1 rounded-lg border border-strong bg-surface px-3 py-1.5 text-xs text-ink focus-visible:ring-2 focus-visible:ring-accent"
+                              />
+                              <button
+                                type="button"
+                                disabled={!newChecklistText.trim()}
+                                onClick={() => {
+                                  const updated = addCustomChecklistItem(
+                                    compiledBrief,
+                                    newChecklistText
+                                  );
+                                  setCompiledBrief(updated);
+                                  persistDraft(rawText, updated);
+                                  setNewChecklistText("");
+                                }}
+                                className="tactile-btn inline-flex items-center gap-1 rounded-lg border border-hairline bg-surface px-3 py-1.5 text-xs font-medium text-ink hover:border-strong disabled:opacity-45"
                               >
-                                {item.claim}
-                              </p>
-                            )}
+                                <Plus className="h-3.5 w-3.5" strokeWidth={1.6} />
+                                Add
+                              </button>
+                            </div>
+
+                            <div className="space-y-2">
+                              {checklist.map((chk) => {
+                                const isDone = chk.status === "done";
+                                const isEditingChk = editingChecklistId === chk.id;
+                                return (
+                                  <div
+                                    key={chk.id}
+                                    className="flex items-start gap-3 rounded-xl border border-hairline bg-surface p-3 transition hover:border-strong"
+                                  >
+                                    <div
+                                      className="pt-0.5"
+                                      title={
+                                        chk.status === "blocked"
+                                          ? "Resolve this specification first before marking complete"
+                                          : undefined
+                                      }
+                                    >
+                                      <Checkbox
+                                        aria-label={`Mark deliverable ${chk.title}`}
+                                        checked={isDone}
+                                        disabled={chk.status === "blocked"}
+                                        onCheckedChange={() => {
+                                          if (chk.status === "blocked") return;
+                                          const updated = toggleChecklistItemDone(
+                                            compiledBrief,
+                                            chk.id
+                                          );
+                                          setCompiledBrief(updated);
+                                          persistDraft(rawText, updated);
+                                        }}
+                                      />
+                                    </div>
+                                    <div className="min-w-0 flex-1">
+                                      <div className="flex flex-wrap items-center justify-between gap-2">
+                                        <span
+                                          className={`rounded-md px-1.5 py-0.5 font-mono text-[10px] font-medium ${
+                                            chk.status === "done"
+                                              ? "bg-[var(--ev-confirmed-bg)] text-[var(--ev-confirmed-ink)]"
+                                              : chk.status === "confirmed"
+                                                ? "bg-subtle text-ink-secondary"
+                                                : "bg-[var(--ev-missing-bg)] text-[var(--ev-missing-ink)]"
+                                          }`}
+                                        >
+                                          {chk.status === "done"
+                                            ? "Completed"
+                                            : chk.status === "confirmed"
+                                              ? "Confirmed Deliverable"
+                                              : "Blocked · To be confirmed"}
+                                        </span>
+                                        <div className="no-print flex items-center gap-1">
+                                          {!isEditingChk && (
+                                            <button
+                                              type="button"
+                                              aria-label="Edit checklist item"
+                                              onClick={() => {
+                                                setEditingChecklistId(chk.id);
+                                                setEditChecklistValue(chk.title);
+                                              }}
+                                              className="rounded p-1 text-ink-muted hover:bg-subtle hover:text-ink"
+                                            >
+                                              <Edit2 className="h-3 w-3" strokeWidth={1.5} />
+                                            </button>
+                                          )}
+                                          {chk.isCustom && (
+                                            <button
+                                              type="button"
+                                              aria-label="Delete custom checklist item"
+                                              onClick={() => {
+                                                const updated = removeCustomChecklistItem(
+                                                  compiledBrief,
+                                                  chk.id
+                                                );
+                                                setCompiledBrief(updated);
+                                                persistDraft(rawText, updated);
+                                              }}
+                                              className="rounded p-1 text-ink-muted hover:bg-subtle hover:text-[var(--ev-missing-ink)]"
+                                            >
+                                              <Trash2 className="h-3 w-3" strokeWidth={1.5} />
+                                            </button>
+                                          )}
+                                        </div>
+                                      </div>
+
+                                      {isEditingChk ? (
+                                        <div className="mt-2 flex flex-col gap-2 sm:flex-row">
+                                          <input
+                                            type="text"
+                                            value={editChecklistValue}
+                                            onChange={(e) =>
+                                              setEditChecklistValue(e.target.value)
+                                            }
+                                            onKeyDown={(e) => {
+                                              if (e.key === "Enter") {
+                                                e.preventDefault();
+                                                const updated = updateChecklistItemTitle(
+                                                  compiledBrief,
+                                                  chk.id,
+                                                  editChecklistValue
+                                                );
+                                                setCompiledBrief(updated);
+                                                persistDraft(rawText, updated);
+                                                setEditingChecklistId(null);
+                                              } else if (e.key === "Escape") {
+                                                setEditingChecklistId(null);
+                                              }
+                                            }}
+                                            className="flex-1 rounded-lg border border-strong bg-subtle px-2.5 py-1 text-xs text-ink focus:bg-surface"
+                                          />
+                                          <div className="flex gap-1.5">
+                                            <button
+                                              type="button"
+                                              onClick={() => {
+                                                const updated = updateChecklistItemTitle(
+                                                  compiledBrief,
+                                                  chk.id,
+                                                  editChecklistValue
+                                                );
+                                                setCompiledBrief(updated);
+                                                persistDraft(rawText, updated);
+                                                setEditingChecklistId(null);
+                                              }}
+                                              className="tactile-btn rounded-md bg-accent px-2.5 py-1 text-[11px] font-medium text-accent-ink"
+                                            >
+                                              Save
+                                            </button>
+                                            <button
+                                              type="button"
+                                              onClick={() => setEditingChecklistId(null)}
+                                              className="tactile-btn rounded-md border border-hairline px-2 py-1 text-[11px] text-ink-secondary"
+                                            >
+                                              Cancel
+                                            </button>
+                                          </div>
+                                        </div>
+                                      ) : (
+                                        <p
+                                          className={`mt-1 text-xs leading-relaxed ${
+                                            isDone
+                                              ? "line-through text-ink-muted"
+                                              : "text-ink"
+                                          }`}
+                                        >
+                                          {chk.title}
+                                        </p>
+                                      )}
+                                      {chk.blockerNote && chk.status === "blocked" && (
+                                        <p className="mt-1 text-[11px] text-ink-secondary">
+                                          {chk.blockerNote}
+                                        </p>
+                                      )}
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
                           </div>
                         );
-                      })}
+                      })()}
                     </Tabs.Content>
 
                     <Tabs.Content value="export" className="space-y-4 p-3.5 sm:space-y-5 sm:p-5 lg:min-h-0 lg:flex-1 lg:overflow-y-auto">
@@ -1521,45 +2064,114 @@ export function WorkspaceClient() {
                                   <div className="flex-1">
                                     <div className="flex items-center justify-between gap-2">
                                       <div className="flex items-center gap-2">
-                                        <span className="rounded border border-hairline bg-subtle px-1.5 py-0.5 font-mono text-[10px] font-semibold text-ink">
+                                        <button
+                                          type="button"
+                                          title="Click to toggle priority between P0 and P1"
+                                          onClick={() =>
+                                            handleToggleQuestionPriority(
+                                              q.id,
+                                              q.priority
+                                            )
+                                          }
+                                          className="rounded border border-hairline bg-subtle px-1.5 py-0.5 font-mono text-[10px] font-semibold text-ink hover:border-strong"
+                                        >
                                           {q.priority}
-                                        </span>
+                                        </button>
                                         <span className="text-[11px] text-ink-muted">
                                           {PILLAR_META[q.pillar].label}
                                         </span>
                                       </div>
-                                      {isCustom && (
-                                        <button
-                                          type="button"
-                                          aria-label="Delete custom question"
-                                          onClick={() => {
-                                            const nextBrief: CompiledBrief = {
-                                              ...compiledBrief,
-                                              questions:
-                                                compiledBrief.questions.filter(
-                                                  (item) => item.id !== q.id
-                                                ),
-                                            };
-                                            setCompiledBrief(nextBrief);
-                                            persistDraft(rawText, nextBrief);
-                                            setSelectedQuestionIds((prev) => {
-                                              const copy = new Set(prev);
-                                              copy.delete(q.id);
-                                              return copy;
-                                            });
-                                          }}
-                                          className="no-print rounded p-1 text-ink-muted hover:bg-subtle hover:text-[var(--ev-missing-ink)]"
-                                        >
-                                          <Trash2
-                                            className="h-3.5 w-3.5"
-                                            strokeWidth={1.5}
-                                          />
-                                        </button>
-                                      )}
+                                      <div className="no-print flex items-center gap-1">
+                                        {editingQuestionId !== q.id && (
+                                          <button
+                                            type="button"
+                                            aria-label="Edit question"
+                                            onClick={() => {
+                                              setEditingQuestionId(q.id);
+                                              setEditQuestionValue(q.question);
+                                            }}
+                                            className="rounded p-1 text-ink-muted hover:bg-subtle hover:text-ink"
+                                          >
+                                            <Edit2
+                                              className="h-3.5 w-3.5"
+                                              strokeWidth={1.5}
+                                            />
+                                          </button>
+                                        )}
+                                        {isCustom && (
+                                          <button
+                                            type="button"
+                                            aria-label="Delete custom question"
+                                            onClick={() => {
+                                              const nextBrief: CompiledBrief = {
+                                                ...compiledBrief,
+                                                questions:
+                                                  compiledBrief.questions.filter(
+                                                    (item) => item.id !== q.id
+                                                  ),
+                                              };
+                                              setCompiledBrief(nextBrief);
+                                              persistDraft(rawText, nextBrief);
+                                              setSelectedQuestionIds((prev) => {
+                                                const copy = new Set(prev);
+                                                copy.delete(q.id);
+                                                return copy;
+                                              });
+                                            }}
+                                            className="rounded p-1 text-ink-muted hover:bg-subtle hover:text-[var(--ev-missing-ink)]"
+                                          >
+                                            <Trash2
+                                              className="h-3.5 w-3.5"
+                                              strokeWidth={1.5}
+                                            />
+                                          </button>
+                                        )}
+                                      </div>
                                     </div>
-                                    <p className="mt-1 text-sm text-ink">
-                                      {q.question}
-                                    </p>
+                                    {editingQuestionId === q.id ? (
+                                      <div className="mt-2 flex flex-col gap-2 sm:flex-row">
+                                        <input
+                                          type="text"
+                                          value={editQuestionValue}
+                                          onChange={(e) =>
+                                            setEditQuestionValue(e.target.value)
+                                          }
+                                          onKeyDown={(e) => {
+                                            if (e.key === "Enter") {
+                                              e.preventDefault();
+                                              handleSaveQuestionEdit(q.id);
+                                            } else if (e.key === "Escape") {
+                                              setEditingQuestionId(null);
+                                            }
+                                          }}
+                                          className="flex-1 rounded-lg border border-strong bg-subtle px-2.5 py-1 text-xs text-ink focus:bg-surface"
+                                        />
+                                        <div className="flex gap-1.5">
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              handleSaveQuestionEdit(q.id)
+                                            }
+                                            className="tactile-btn rounded-md bg-accent px-2.5 py-1 text-[11px] font-medium text-accent-ink"
+                                          >
+                                            Save
+                                          </button>
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              setEditingQuestionId(null)
+                                            }
+                                            className="tactile-btn rounded-md border border-hairline px-2 py-1 text-[11px] text-ink-secondary"
+                                          >
+                                            Cancel
+                                          </button>
+                                        </div>
+                                      </div>
+                                    ) : (
+                                      <p className="mt-1 text-sm text-ink">
+                                        {q.question}
+                                      </p>
+                                    )}
                                     <p className="mt-1 text-xs text-ink-secondary">
                                       {q.rationale}
                                     </p>

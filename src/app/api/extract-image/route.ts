@@ -1,21 +1,40 @@
 import { GoogleGenAI } from "@google/genai";
 import { NextRequest, NextResponse } from "next/server";
+import {
+  ALLOWED_IMAGE_MIMES,
+  isValidImageMagicBytes,
+} from "@/server/media-safety";
+import { checkEndpointRateLimit } from "@/server/rate-limit";
 
 const NO_STORE_HEADERS = { "Cache-Control": "no-store" };
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
-const ALLOWED_MIME = new Set([
-  "image/png",
-  "image/jpeg",
-  "image/webp",
-  "image/gif",
-]);
 
 export async function POST(request: NextRequest) {
   const byokProvider = request.headers.get("x-byok-provider")?.trim().toLowerCase();
   const byokKey = request.headers.get("x-byok-key")?.trim();
+  const usingByok = byokProvider === "gemini" && Boolean(byokKey);
+
+  if (!usingByok) {
+    const rate = await checkEndpointRateLimit(
+      request.headers,
+      "extract-image",
+      10,
+      60_000,
+      { failClosedOnRedisError: true }
+    );
+    if (!rate.allowed) {
+      return NextResponse.json(
+        {
+          error:
+            "Screenshot OCR rate limit reached. Wait a minute or add your own Gemini key in Settings.",
+        },
+        { status: 429, headers: NO_STORE_HEADERS }
+      );
+    }
+  }
+
   const geminiKey =
-    (byokProvider === "gemini" && byokKey) ||
-    process.env.GEMINI_API_KEY?.trim();
+    (usingByok ? byokKey : undefined) || process.env.GEMINI_API_KEY?.trim();
 
   if (!geminiKey) {
     return NextResponse.json(
@@ -45,7 +64,7 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  if (!ALLOWED_MIME.has(file.type)) {
+  if (!ALLOWED_IMAGE_MIMES.has(file.type)) {
     return NextResponse.json(
       { error: "Supported image formats: PNG, JPEG, WebP, GIF." },
       { status: 400, headers: NO_STORE_HEADERS }
@@ -60,7 +79,16 @@ export async function POST(request: NextRequest) {
   }
 
   try {
-    const buffer = Buffer.from(await file.arrayBuffer());
+    const arrayBuffer = await file.arrayBuffer();
+    const bytes = new Uint8Array(arrayBuffer);
+    if (!isValidImageMagicBytes(bytes, file.type)) {
+      return NextResponse.json(
+        { error: "Image file signature does not match its declared format." },
+        { status: 415, headers: NO_STORE_HEADERS }
+      );
+    }
+
+    const buffer = Buffer.from(arrayBuffer);
     const base64 = buffer.toString("base64");
 
     const ai = new GoogleGenAI({ apiKey: geminiKey });
